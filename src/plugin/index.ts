@@ -5,8 +5,11 @@ import { readFileSync } from "node:fs";
 import { discoverAgent, type DiscoveredAgent } from "./discover.js";
 import { loadAnthropicCatalog, buildModelsInfo } from "./catalog.js";
 import { readCacheKeyed, writeCache } from "./cache.js";
-import { getLink, clearLink, listLinks } from "./sessions.js";
+import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
+import { BRIDGE_NOTICE } from "../provider/history.js";
+import { selectImport, renderImportList, buildTranscript, renderImported, importDescription } from "./session-import.js";
+import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
 import { publishAgentRules } from "./bridge-rules.js";
 import { FALLBACK_MODES, modeAgentDefs, pairTarget, subagentDecision, isProviderModel, refString, type ModelRef, type PairingState } from "./pairing.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
@@ -355,6 +358,7 @@ export const ACPPlugin = Plugin.define({
         if (link?.acpSessionId) {
           event.options.resumeId = link.acpSessionId;
           event.options.resumeLen = link.sentHistoryLen;
+          if (link.imported) event.options.resumeImported = true;
           // Seed the cumulative usage snapshot so per-turn deltas stay correct
           // after a restart (ACP usage is cumulative per session).
           if (link.lastUsage) event.options.resumeLastUsage = link.lastUsage;
@@ -553,9 +557,66 @@ export const ACPPlugin = Plugin.define({
       });
     });
 
+    // `/session-import-acp [all|<text>|<session id>]`: lists the agent's own sessions
+    // (`session/list`) or, given one id, brings it into a new OpenCode session: linked to it
+    // (so the agent resumes, never replays) and with the transcript as history for other models.
+    const importCommand = await ctx.command?.transform?.((editor) => {
+      editor.add({
+        name: "session-import-acp",
+        description: "List the Claude Code sessions the agent has, or import one into OpenCode: `/session-import-acp` lists, `/session-import-acp <session id>` imports.",
+        execute: async (input) => {
+          const arg = String((input.prompt as any)?.text ?? "").trim();
+          const here = String(input.sessionID);
+          let onAcp = false;
+          try {
+            const cur: any = await ctx.session.get({ sessionID: here as any });
+            onAcp = isProviderModel(cur?.model, providerId) || pairing.acpAgents.has(String(cur?.agent ?? ""));
+          } catch { /* unknown: don't wake anything */ }
+          const say = (text: string) => (ctx.session as any).synthetic({
+            sessionID: input.sessionID, text, description: "Claude Code session import (acpbridge)", delivery: "queue", resume: onAcp,
+          });
+          try {
+            const command = opts.command ?? process.env.ACP_COMMAND;
+            if (!command) throw new Error("no `command` in the plugin options");
+            const claudeExecutable = opts.claudeExecutable ?? process.env.CLAUDE_CODE_EXECUTABLE ?? detectClaudeExecutable();
+            const agentOpts = { ...providerOptions(opts), command, claudeExecutable } as any;
+            const linked = new Map(listLinks().map((l) => [l.acpSessionId, l.ocSession]));
+            const rows = (await listAgentSessions(agentOpts)).map((r) => ({ ...r, linkedTo: linked.get(r.sessionId) }));
+            const pick = selectImport(rows, arg);
+            if (pick.kind !== "import") {
+              await say(renderImportList(pick.rows, { total: rows.length, arg, ambiguous: pick.kind === "ambiguous" }));
+              return;
+            }
+            const row = pick.row;
+            const updates = await replayAgentSession(agentOpts, row.sessionId, row.cwd);
+            const agent = [...pairing.acpAgents].find((a) => a.startsWith("claude-"));
+            const created: any = await (ctx.session as any).create({
+              title: row.title || `Claude Code ${row.sessionId.slice(0, 8)}`,
+              ...(agent ? { agent } : {}),
+              location: { directory: row.cwd },
+            });
+            const ocSession = String(created?.id);
+            // The agent session already holds everything: the first turn resumes it (`imported`), and the
+            // transcript is a bridge notice, so it is for other models only and never reaches Claude.
+            // `resume` makes the new (claude-*) session's own turn take it from the inbox, answered by
+            // the bridge itself, so it is in the history before the user's first prompt.
+            setImportedLink(ocSession, row.sessionId, row.cwd);
+            await (ctx.session as any).synthetic({
+              sessionID: ocSession, text: buildTranscript(updates, row), description: importDescription(row.sessionId), delivery: "queue", resume: !!agent,
+            });
+            await say(renderImported({ sessionId: row.sessionId, cwd: row.cwd, ocSession, messages: updates.length }));
+          } catch (e) {
+            dbg(`session-import-acp failed: ${e instanceof Error ? e.stack || e.message : String(e)}`);
+            await say(`${BRIDGE_NOTICE}\nSession import failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        },
+      });
+    });
+
     return async () => {
       closed.abort();
       await sessionsCommand?.dispose();
+      await importCommand?.dispose();
       clearTimeout(duplicateCheck);
       for (const timer of pending.values()) clearTimeout(timer);
       pending.clear();

@@ -8,6 +8,21 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-11-28
+
+### Added
+
+- **`/session-import-acp`**: brings a session the agent already has (e.g. one started in Claude Code)
+  into OpenCode. With no argument it lists the agent's sessions (`session/list`, so it works with any
+  ACP agent; `all` or a filter text narrow it, sessions already in OpenCode are marked). With a session
+  id (or a unique prefix of 6+ characters) it replays that session (`session/load`), creates an
+  OpenCode session in the same directory on a `claude-*` agent and links it: the first prompt
+  **resumes** the agent session (no history replay), and the conversation is posted as a bridge notice
+  (text of the user/assistant turns plus one line per tool, last 200 000 characters) so a model of
+  another provider can continue it too.
+- Registry links can carry `imported`: the first turn resumes at length 0 (the agent session holds
+  history OpenCode never sent); the first normal link update drops the flag.
+
 ## [0.14.0] — 2026-11-27
 
 ### Added

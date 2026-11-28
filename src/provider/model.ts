@@ -855,7 +855,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // resumed where it was created: its transcript lives under that directory's slug, and
     // entries from before the registry kept one were all created in the default.
     let cwd = this.sessionCwd(po);
-    if (resumeId && sameConv && resumeLen > 0) {
+    if (resumeId && sameConv && (resumeLen > 0 || po.resumeImported === true)) {
       const resumeCwd = typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd();
       // The registry proves what the agent session holds (`sentHash`): a history that no
       // longer starts with it was rewound, and resuming would bring the undone turns back.
@@ -1980,7 +1980,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const own = all[this.provider];
     if (own && typeof own === "object") return own as Record<string, any>;
     const SHAPE_KEYS = new Set([
-      "ocSession", "ocAgent", "resumeId", "resumeLen", "resumeConvKey", "resumeLastUsage", "resumeIdPrefixes",
+      "ocSession", "ocAgent", "resumeId", "resumeLen", "resumeImported", "resumeConvKey", "resumeLastUsage", "resumeIdPrefixes",
       "requestKind", "hasQuestion", "ocDirectory", "resumeCwd",
       "mode", "effort", "thinking", "systemPromptMode", "forwardEnvContext",
       "tools", "allowedTools", "disallowedTools", "settingSources", "strictMcpConfig",

@@ -56,6 +56,9 @@ export interface SessionLink {
   /** Earlier Claude Code sessions of this conversation (forks, replays), newest first: still
    *  resumable with `claude --resume`, e.g. to pick up the state from before a revert. */
   previous?: string[];
+  /** Created by `/session-import-acp`: the agent session holds history OpenCode never sent, so
+   *  the first turn resumes it at length 0. The first `setLink` after that drops the flag. */
+  imported?: boolean;
 }
 
 /** Earlier Claude Code sessions kept per conversation. */
@@ -156,6 +159,18 @@ export function setLink(
     atomicWriteJson(all);
   } catch {
     /* best-effort: a missing registry just means resume won't kick in */
+  }
+}
+
+/** Link a freshly imported agent session (see `SessionLink.imported`). */
+export function setImportedLink(ocSession: string, acpSessionId: string, cwd: string): void {
+  try {
+    mkdirSync(DIR, { recursive: true });
+    const all = readAll();
+    all[ocSession] = { acpSessionId, sentHistoryLen: 0, ts: Date.now(), cwd, imported: true };
+    atomicWriteJson(all);
+  } catch {
+    /* best-effort, same policy as setLink */
   }
 }
 
