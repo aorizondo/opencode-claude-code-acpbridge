@@ -709,7 +709,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // (2) Reuse the live session whenever we can — this is what keeps the cache warm.
     if (t) {
       let drop: string | null = null;
-      if (t.compacting) await Promise.race([t.compacting, new Promise((r) => setTimeout(r, COMPACT_WAIT_MS))]);
+      if (t.compacting) await this.waitCompacting(t.compacting);
       if (t.systemKey !== systemKey) drop = "system prompt changed";
       else if (t.cfgKey !== cfgKey) {
         // Another agent profile (native tools, allowed tools, setting sources…): those are
@@ -1247,7 +1247,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private async serveCompaction(
     t: TurnState, controller: StreamController, options: LanguageModelV3CallOptions, ref: TurnRef, mode: string,
   ): Promise<boolean> {
-    if (t.compacting) await Promise.race([t.compacting, new Promise((r) => setTimeout(r, COMPACT_WAIT_MS))]);
+    if (t.compacting) await this.waitCompacting(t.compacting);
     if (t.inflight || t.pendingTools.size || t.pendingPermissions.size || t.queuedItems.length) return false;
     ref.t = t;
     t.controller = controller;
@@ -1458,6 +1458,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.controller = controller;
     if (ok) this.sendPrompt(t, blocks, false);
     else this.onPromptError(t, new Error("Claude Code: the agent session went out of sync and could not be re-opened. Send the message again."));
+  }
+
+  /** Wait (bounded) for a hidden /compact; the timer is cleared and unref'd so a finished
+   *  compaction never leaves a 3-minute handle keeping the process alive. */
+  private async waitCompacting(p: Promise<unknown>) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([p, new Promise<void>((r) => { timer = setTimeout(r, COMPACT_WAIT_MS); timer.unref?.(); })]);
+    clearTimeout(timer);
   }
 
   /** Wait (bounded) for the running prompt to settle — e.g. after a cancel. */

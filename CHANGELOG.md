@@ -8,6 +8,14 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-11-30
+
+### Fixed
+
+- A finished hidden `/compact` no longer leaves its 3-minute wait timer alive: the timer is
+  cleared (and unref'd) once compaction settles. It kept the process running after the work was
+  done, and `test/revert.test.mjs` hung for minutes.
+
 ## [0.15.0] — 2026-11-28
 
 ### Added
