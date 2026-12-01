@@ -48,7 +48,7 @@ export class McpHost {
    *  counter restarts at 0 and re-mints `acp_1`, `acp_2`, … — which then collide with
    *  old tool-results still in OpenCode's replayed history and `detectContinuation`
    *  resolves a fresh call with a STALE result. The caller passes a random-nonce prefix. */
-  constructor(private readonly name = "opencode", private readonly idPrefix = "acp_") {}
+  constructor(private readonly name = "host", private readonly idPrefix = "acp_") {}
 
   setTools(tools: McpToolDef[]) {
     this.tools = tools;

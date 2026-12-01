@@ -304,7 +304,7 @@ export function buildClaudeCodeOptions(ctrl: ClaudeCodeControl): Record<string, 
   // OpenCode runs (and permission-checks) its own tools: auto-allow them on the agent
   // side for EVERY agent, not just ours — a subagent inheriting this model used to
   // double-prompt, or have every tool denied when it lacks `question`.
-  set("allowedTools", ctrl.allowedTools ?? ["mcp__opencode"]);
+  set("allowedTools", ctrl.allowedTools ?? ["mcp__host"]);
   set("disallowedTools", ctrl.disallowedTools);
   set("model", ctrl.model);
   set("fallbackModel", ctrl.fallbackModel);

@@ -413,7 +413,7 @@ test("FORMAT: a full replay is a bounded <conversation_history> followed by the 
     const r = run(model, opts(h, { session: "ses_f2" }));
     const ns = await agent.next("newSession");
     const p = await agent.next("prompt");
-    assert.match(p.text, /^<opencode_context>|^<conversation_history>/);
+    assert.match(p.text, /^<context>|^<conversation_history>/);
     assert.match(p.text, /<conversation_history>[\s\S]*TAREA-INICIAL[\s\S]*<omitted messages="\d+"[\s\S]*<\/conversation_history>\nPETICION-ACTUAL$/);
     assert.ok(p.text.length < 450_000, `replay bounded (${p.text.length})`);
     await reply(agent, ns.sessionId, r, "ok");
@@ -606,7 +606,7 @@ test("#19: every agent auto-allows OpenCode's tools; one without `question` gets
     const sub = { session: "ses_g1", agent: "general", extra: { hasQuestion: false } };
     const t1 = await first(agent, model, [SYS, user("investiga")], sub);
     const ns = agent.log.find((e) => e.type === "newSession");
-    assert.deepEqual(ns.meta.claudeCode.options.allowedTools, ["mcp__opencode"]);
+    assert.deepEqual(ns.meta.claudeCode.options.allowedTools, ["mcp__host"]);
     const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }];
     const outcome = await agent.requestPermission(t1.sid, { toolCallId: "tu", title: "Read /x", kind: "read", rawInput: { file_path: "/x" } }, options);
     assert.deepEqual(outcome.outcome, { outcome: "selected", optionId: "reject" });
@@ -1042,14 +1042,14 @@ test("4.1: a native Task/WebSearch leaves a portable trace in the answer; OpenCo
     await tc("tu_task", "Agent", "Buscar el bug de login");
     await tc("tu_ws", "WebSearch", '"acp protocol"', { parentToolUseId: "tu_task" });
     await done1("tu_ws", "resultado web");
-    await tc("tu_mcp", "mcp__opencode__read", "mcp__opencode__read");
+    await tc("tu_mcp", "mcp__host__read", "mcp__host__read");
     await done1("tu_mcp", "contenido");
     await done1("tu_task", "El bug está en auth.ts:42");
     await reply(agent, t1.sid, t1.r, "Listo.");
     const text = textOf(t1.r.parts);
     assert.match(text, /↳ ⚙ WebSearch: "acp protocol"\n\n```text\nresultado web\n```/);
     assert.match(text, /⚙ Agent: Buscar el bug de login\n\n```text\nEl bug está en auth\.ts:42\n```/);
-    assert.doesNotMatch(text, /mcp__opencode__read/);
+    assert.doesNotMatch(text, /mcp__host__read/);
     // the trace is the agent's own output: not sent back to it next turn — whether V2
     // stores one part per block (what it does) or the step's text as a single part
     const parts = [];

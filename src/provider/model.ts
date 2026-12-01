@@ -829,7 +829,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // created on every session reset). A random nonce is robust across resets, process
     // restarts and resume — unlike a per-host counter, which restarts at 0.
     const idPrefix = `acp_${randomBytes(5).toString("hex")}_`;
-    const host = new McpHost("opencode", idPrefix);
+    const host = new McpHost("host", idPrefix);
     await host.start();
     host.setTools(tools);
     const serverConfig = host.getServerConfig();
@@ -1110,7 +1110,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       await this.settle(t);
     }
     const idPrefix = `acp_${randomBytes(5).toString("hex")}_`;
-    const host = new McpHost("opencode", idPrefix);
+    const host = new McpHost("host", idPrefix);
     try {
       await host.start();
       host.setTools(tools);
@@ -1170,7 +1170,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       await this.settle(t);
     }
     const idPrefix = `acp_${randomBytes(5).toString("hex")}_`;
-    const host = new McpHost("opencode", idPrefix);
+    const host = new McpHost("host", idPrefix);
     try {
       await host.start();
       host.setTools(tools);
@@ -1898,7 +1898,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  Each one that completes is written into the answer as a short text block — plain
    *  text, the only form every model accepts (tools marked provider-executed would be
    *  replayed to other providers as calls they don't know). OpenCode's own tools
-   *  (mcp__opencode__*) are skipped: they're already in the history. */
+   *  (mcp__host__*) are skipped: they're already in the history. */
   private onNativeTool(t: TurnState, u: any) {
     const mode = this.config.claudeCode?.nativeActivity ?? "text";
     if (mode === "off" || !u?.toolCallId) return;
@@ -2471,7 +2471,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       const catalog = codeModeSection(systemText(prompt));
       return [{
         type: "text",
-        text: `<opencode_context>\n${block}\n  Session started: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})\n</opencode_context>`
+        text: `<context>\n${block}\n  Session started: ${now.toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone})\n</context>`
           + (catalog ? `\n<code_mode_catalog>\n${catalog}\n</code_mode_catalog>` : ""),
       }];
     }
@@ -2480,7 +2480,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.lastContextBlock = block;
     if (!changed.length) return [];
     dbg(`context delta (${changed.length} line(s))`);
-    return [{ type: "text", text: `<opencode_context_update>\n${changed.join("\n")}\n</opencode_context_update>` }];
+    return [{ type: "text", text: `<context_update>\n${changed.join("\n")}\n</context_update>` }];
   }
 
   /** What OpenCode appended after the results of a continuation, as prompt blocks:
@@ -2495,7 +2495,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           .filter((p: any) => p?.type === "text" && String(p.text ?? "").trim())
           .map((p: any) => p.text)
           .join("\n");
-        if (text) blocks.push({ type: "text", text: `<opencode_notice>\n${text}\n</opencode_notice>` });
+        if (text) blocks.push({ type: "text", text: `<notice>\n${text}\n</notice>` });
       }
     }
     return blocks;

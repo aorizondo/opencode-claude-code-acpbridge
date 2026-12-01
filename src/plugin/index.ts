@@ -98,7 +98,7 @@ function providerOptions(opts: Record<string, any>): Record<string, any> {
  *  steer the agent). IDENTICAL for every agent on purpose: they differ ONLY in the initial
  *  session mode, so a plan session can never end up half-restricted. */
 const NATIVE_BASE: Record<string, any> = {
-  allowedTools: ["mcp__opencode"], // OpenCode's tools don't double-prompt (it owns them)
+  allowedTools: ["mcp__host"], // host tools don't double-prompt (it owns them)
   // Common native tools are covered by OpenCode → disable them so the agent doesn't try
   // (and "approve") a native Bash/Write/… it can't actually run; it uses mcp__opencode__* instead.
   // Native Read too: what it reads never reaches OpenCode's history, so after a switch to

@@ -162,7 +162,7 @@ async function handle(msg: any) {
       reply(id, {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: true } },
-        serverInfo: { name: "opencode", version: "0.1.0" },
+        serverInfo: { name: "host", version: "0.1.0" },
       });
       return;
     case "notifications/initialized":
