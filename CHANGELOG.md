@@ -8,6 +8,18 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.16.1] — 2026-12-06
+
+### Changed
+
+- **Tools and instructions updated mid-turn reach the running turn.** When OpenCode changes its tools
+  between two steps of a tool loop (an MCP server connects, a skill loads), the live session re-fetches
+  its tool list before the tool results go back. Before, the change waited for the next user message.
+  - In `pointer` mode, changed instructions ride along as a `<system-update>` in the same turn.
+    `preset`, `replace` and `append` apply them from the next turn, as before.
+  - A working-directory change mid-turn is logged; it applies to the next session.
+  - Ported from acp-openai-gateway.
+
 ## [0.16.0] — 2026-12-06
 
 > **Use at your own risk.** The new defaults change what Anthropic's classifier sees, so an
