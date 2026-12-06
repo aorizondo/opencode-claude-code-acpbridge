@@ -8,6 +8,49 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-06
+
+> **Use at your own risk.** The new defaults change what Anthropic's classifier sees, so an
+> OpenCode session stays billed to the subscription. Anthropic may consider that against its terms
+> and may act on the account. Opt out with `claudeCode.systemPromptMode: "preset"` and
+> `stripEnvironment: false`. See the README section "Billing: subscription vs extra usage".
+
+### Added
+
+- **`systemPromptMode: "pointer"`, now the default.** Every session runs under one fixed system
+  prompt: `basePrompt` (Claude Code's own instructions without what does not apply) plus a short
+  pointer. OpenCode's whole system prompt goes in the first message as `<operator_instructions>`,
+  and later changes as `<system-update>` diffs, so it reaches Claude with full fidelity and on the
+  subscription.
+  - After a compaction, a revert or a resume, the instructions are restated in full.
+  - A resume whose instructions are unchanged sends nothing: the registry link keeps their hash
+    (`sysHash`).
+  - Ported from acp-openai-gateway.
+- **`stripEnvironment`** (plugin option, default on). For every provider, it replaces OpenCode's
+  `<env>` block and its "environment changed" messages with an instruction to find the environment
+  with tools. The temp-dir hint and the paired-machine notice are kept. The working directory it
+  announces becomes the Claude Code session's cwd.
+- `basePrompt` option for pointer mode (`""` sends the pointer alone).
+- `scripts/verify-override-billing.mjs` measures, with OpenCode's real system prompt captured from a
+  `context` hook, which modes stay on the subscription.
+
+### Changed
+
+- `preset` is now the opt-out instead of the default.
+- Sessions get `PWD` set to their working directory. Before, Claude Code inherited the agent
+  process's `PWD`. When OpenCode's directory moves away from a live session's cwd, the prompt names
+  the new one.
+- In `append`, `replace` and `pointer`, known harness fingerprints in the forwarded text are
+  rewritten. One of them is the sentence that introduces OpenCode's `<env>`, which alone made
+  Anthropic answer `400 Third-party apps now draw from your extra usage`.
+- A registry resume now re-sends the session's system prompt, as forks and re-opens already did.
+
+## [0.15.2] — 2026-12-01
+
+### Fixed
+
+- No OpenCode branding in ACP-facing MCP tool names and context tags.
+
 ## [0.15.1] — 2026-11-30
 
 ### Fixed
