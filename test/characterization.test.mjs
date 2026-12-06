@@ -853,7 +853,7 @@ test("#29: each Claude Code session works in its OpenCode session's directory", 
   const { createFakeAgent } = await import("./helpers.mjs");
   const agent = createFakeAgent();
   // No provider `cwd`: the session's own directory decides.
-  const model = new ACPOrchestratorModel({ command: "fake", claudeCode: {}, transport: agent.transport });
+  const model = new ACPOrchestratorModel({ command: "fake", claudeCode: { systemPromptMode: "preset" }, transport: agent.transport });
   try {
     const a = run(model, opts([SYS, user("uno")], { session: "ses_d29a", extra: { ocDirectory: "/proj/a" } }));
     const na = await agent.next("newSession");
@@ -872,7 +872,7 @@ test("#29: a registered session resumes where it was created; an old entry, in t
   const { ACPOrchestratorModel } = await import("../dist/provider/model.js");
   const { createFakeAgent } = await import("./helpers.mjs");
   const agent = createFakeAgent();
-  const model = new ACPOrchestratorModel({ command: "fake", claudeCode: {}, transport: agent.transport });
+  const model = new ACPOrchestratorModel({ command: "fake", claudeCode: { systemPromptMode: "preset" }, transport: agent.transport });
   const hist = [SYS, user("uno"), asst("R1"), user("dos")];
   try {
     const r1 = run(model, opts(hist, { session: "ses_d29c", extra: { ocDirectory: "/proj/new", resumeId: "old-1", resumeLen: 2, resumeCwd: "/proj/old" } }));

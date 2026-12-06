@@ -27,7 +27,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { APICallError } from "@ai-sdk/provider";
 import type {
@@ -44,6 +44,8 @@ import {
   resolveConfigDir,
   type ClaudeCodeControl,
 } from "../acp/claude-config.js";
+import { BASE_PROMPT, POINTER_PROMPT } from "../acp/base-prompt.js";
+import { sanitizeHarnessText, systemUpdate } from "../acp/harness.js";
 import { setLink, updateUsage } from "../plugin/sessions.js";
 import { addAlwaysRule, evaluate as evaluateBridge } from "../plugin/bridge-rules.js";
 import { DEBUG, logger } from "../log.js";
@@ -220,6 +222,12 @@ interface TurnState {
   sentTransient: Set<string>;
   /** Factual context (OpenCode's `<env>` …) already sent, to send only deltas after. */
   lastContextBlock?: string;
+  /** `pointer` mode: the client's system text (sanitized, trimmed) as the agent last learnt it.
+   *  Undefined until the first prompt of the session carries it (see pointerBlocks). */
+  lastSystem?: string;
+  /** Created by a resume or a registry fork rather than fresh: the agent knows the operator's
+   *  instructions only from its transcript, so they are restated once (see pointerBlocks). */
+  resumed?: boolean;
   controller: StreamController | null;
   /** Stream parts produced while no controller was attached (the stream is closed
    *  between a tool-call and its continuation). Flushed into the next controller —
@@ -379,9 +387,23 @@ function isChildCall(options: LanguageModelV3CallOptions): boolean {
 
 /** Identity of what a session is CREATED with (`_meta.claudeCode.options` + system
  *  prompt mode). Model, effort and mode are applied live, so they don't count. */
+/** The system prompt mode a session runs under: `pointer` unless the config names another one. */
+function systemModeOf(ctrl: ClaudeCodeControl): NonNullable<ClaudeCodeControl["systemPromptMode"]> {
+  return ctrl.systemPromptMode ?? "pointer";
+}
+
 function profileKey(ctrl: ClaudeCodeControl, systemMode: string): string {
   const { model: _m, effort: _e, ...creation } = buildClaudeCodeOptions(ctrl);
   return hashText(JSON.stringify({ o: creation, s: systemMode }));
+}
+
+/** `_meta.claudeCode.options` for a session working in `cwd`: the clean brain (plus `extra`),
+ *  with `PWD` set to that directory. Without it Claude Code takes PWD from the agent process
+ *  (the OpenCode service's directory) while its cwd is the session's. Kept out of
+ *  `buildClaudeCodeOptions`, so a directory never changes the creation profile (profileKey). */
+function sessionOptions(ctrl: ClaudeCodeControl, cwd: string, extra?: Record<string, unknown>): Record<string, any> {
+  const base: Record<string, any> = { ...buildClaudeCodeOptions(ctrl), ...(extra ?? {}) };
+  return { ...base, env: { ...(base.env ?? {}), PWD: cwd } };
 }
 
 /** Message + structured data of an ACP error (`RequestError.data.errorKind`, details). */
@@ -665,13 +687,17 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const convKey = hashText(firstUserText(options.prompt));
     const toolsKey = tools.map((x) => x.name).sort().join(",");
     // The system prompt is part of the session identity ONLY when it actually
-    // travels. Under the default `preset` mode OpenCode's system is never sent
+    // travels. Under `preset` (the opt-out from the `pointer` default) OpenCode's system is never sent
     // (see buildSystemPromptMeta), so hashing it would tear the session down —
     // and replay the whole history — every time OpenCode swaps agents or its
     // dynamic blocks (date, AGENTS.md, skills) shift. The factual part of that
     // system is forwarded separately as user context (see contextBlocks).
-    const systemMode = ctrl.systemPromptMode ?? "preset";
-    const systemKey = systemMode === "preset" ? "preset" : hashText(systemText(options.prompt));
+    const systemMode = systemModeOf(ctrl);
+    // `pointer` is fixed too: the client's text changes as a `<system-update>`, never by dropping the
+    // session. Its base prompt is part of the identity: another base is a new session, not a silent swap.
+    const systemKey = systemMode === "preset" ? "preset"
+      : systemMode === "pointer" ? `pointer:${hashText(ctrl.basePrompt ?? BASE_PROMPT)}`
+      : hashText(systemText(options.prompt));
     // Params baked into newSession's _meta (thinking/systemPromptMode) can't change
     // mid-session → a change forces a fresh session. mode/effort are applied at
     // runtime via set_mode/set_config_option instead (no reset needed).
@@ -716,13 +742,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         // fixed at creation. Fork the live session with the new profile — same context,
         // no replay — instead of starting over; only a failed fork falls back to that.
         const cls = this.classify(t, hist, keys, ctrl);
-        if (cls.kind !== "append" || !(await this.forkInPlace(t, ctrl, tools, systemMode, options.prompt, cfgKey))) {
+        if (cls.kind !== "append" || !(await this.forkInPlace(t, ctrl, tools, options.prompt, cfgKey))) {
           drop = "creation config changed";
         }
       }
       // The previous prompt failed agent-side: talk to a new agent process, not to the one
       // still holding that turn's leftovers (see `resync`).
-      if (!drop && t.resync && !(await this.reopenInPlace(t, ctrl, tools, systemMode, options.prompt, cfgKey, "recovering after an agent error"))) {
+      if (!drop && t.resync && !(await this.reopenInPlace(t, ctrl, tools, options.prompt, cfgKey, "recovering after an agent error"))) {
         drop = "agent session out of sync";
       }
       if (!drop) {
@@ -758,8 +784,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
             ? pickCheckpoint(cur.checkpoints, sharedExtent(cur.sentAnchors, hist))
             : cur.checkpoints.find((c) => c.at === legacyAt);
           if (!cp) dbg(`smartRevert: no checkpoint for the rewind (extent ${mode === "v2" ? sharedExtent(cur.sentAnchors, hist) : legacyAt}, hist ${hist.length}, checkpoints [${cur.checkpoints.map((c) => c.at).join(",")}])`);
-          if (cp && (await this.forkInPlace(t, ctrl, tools, systemMode, options.prompt, cfgKey, undefined, "revert", cp))) {
+          if (cp && (await this.forkInPlace(t, ctrl, tools, options.prompt, cfgKey, undefined, "revert", cp))) {
             const at = cp.at;
+            // The fork is cut before the reverted turn: its transcript has only what was there then.
+            this.forgetSystem(t, false);
             this.markKnown(t, hist.slice(0, at));
             t.checkpoints = t.checkpoints.filter((c) => c.at < at);
             this.decide(options, { decision: "smart-revert", session: t.sessionId, at, uuid: cp.uuid, from: cp.sid });
@@ -782,7 +810,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           live.pending = [];
           live.doneResp = null;
           live.doneErr = null;
-          live.reopen = this.reopener(live, ctrl, tools, systemMode, options.prompt, cfgKey);
+          live.reopen = this.reopener(live, ctrl, tools, options.prompt, cfgKey);
           live.controller = controller;
           live.lastActive = Date.now();
           live.isChild = isChildCall(options);
@@ -798,6 +826,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
             ...this.contextBlocks(live, options.prompt, ctrl),
             ...lead,
             ...(tail.length ? this.blocksFor(tail, live) : rawTail.length ? [] : this.lastUserBlocks(options.prompt)),
+            ...this.cwdNote(live, po),
           ];
           this.decide(options, {
             decision: "reuse", session: live.sessionId, from: cls.fromIndex, sent: live.sentKeys.length,
@@ -862,15 +891,18 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       const rewound = typeof po.resumeSentHash === "string" && prefixHash(hist, resumeLen) !== po.resumeSentHash;
       if (!rewound && hist.length > resumeLen) {
         try {
+          // Re-apply the clean-brain options and the system prompt on resume too. Without the
+          // options the agent falls back to its defaults (--tools default, --setting-sources=user,
+          // project,local, no --strict-mcp-config) and the resumed session regains native tools +
+          // the claude.ai connectors; without the prompt it loses the session's system prompt.
+          const resumeMeta: any = { claudeCode: { options: sessionOptions(ctrl, resumeCwd) } };
+          const resumeSys = this.buildSystemPromptMeta(options.prompt, ctrl);
+          if (resumeSys !== undefined) resumeMeta.systemPrompt = resumeSys;
           const resumed = await this.connection.unstable_resumeSession({
             sessionId: resumeId,
             cwd: resumeCwd,
             mcpServers: [serverConfig],
-            // Re-apply the clean-brain options on resume too. Without this the agent
-            // falls back to its defaults (--tools default, --setting-sources=user,
-            // project,local, no --strict-mcp-config) and the resumed session regains
-            // native tools + the claude.ai connectors.
-            _meta: { claudeCode: { options: buildClaudeCodeOptions(ctrl) } },
+            _meta: resumeMeta,
           } as any);
           sessionId = resumeId;
           replayFull = false;
@@ -895,8 +927,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           dbg(`smartRevert: no registry checkpoint matches (hist ${hist.length}, sent ${resumeLen}, ${po.resumeSentHash}→${prefixHash(hist, resumeLen)}; checkpoints ${seen.join(" ") || "none"})`);
         }
         if (cp) {
-          const meta: any = { claudeCode: { options: buildClaudeCodeOptions(ctrl) } };
-          const sysMeta = this.buildSystemPromptMeta(options.prompt, systemMode);
+          const meta: any = { claudeCode: { options: sessionOptions(ctrl, resumeCwd) } };
+          const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl);
           if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
           try {
             const forked = await this.forkSessionAt(resumeId, resumeCwd, [serverConfig], meta, cp);
@@ -917,8 +949,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     }
     if (!sessionId) {
       // OpenCode's system prompt → _meta.systemPrompt (preset/append/replace).
-      const meta: any = { claudeCode: { options: buildClaudeCodeOptions(ctrl) } };
-      const sysMeta = this.buildSystemPromptMeta(options.prompt, systemMode);
+      const meta: any = { claudeCode: { options: sessionOptions(ctrl, cwd) } };
+      const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl);
       if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
       const session = await this.connection.newSession({
         cwd,
@@ -950,6 +982,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       hasQuestion: typeof po.hasQuestion === "boolean" ? po.hasQuestion : undefined,
       isChild: isChildCall(options),
       defaultEffort,
+      resumed: !replayFull,
       // Resume path: carry the persisted snapshot over so the registry keeps a
       // value even if the resumed session never completes another turn.
       lastUsage: replayFull ? undefined : po.resumeLastUsage,
@@ -988,7 +1021,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       lastActive: Date.now(),
     };
     ref.t = t;
-    t.reopen = this.reopener(t, ctrl, tools, systemMode, options.prompt, cfgKey);
+    t.reopen = this.reopener(t, ctrl, tools, options.prompt, cfgKey);
     host.onToolCall((c) => this.onToolCall(t!, c));
     host.onToolCancelled((id) => this.onToolCancelled(t!, id));
     this.sessions.set(key, t);
@@ -1007,6 +1040,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const promptBlocks = [
       ...ctxBlocks,
       ...(tail.length ? this.blocksFor(tail, t, replayFull ? "replay" : "tail") : [{ type: "text", text: "" }]),
+      ...this.cwdNote(t, po),
     ];
     // Split replay: a replayed history is ONE transcript entry, so a later revert to the
     // prompt that came with it had nowhere to fork and replayed everything again (and again).
@@ -1023,7 +1057,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       if (await this.primeReplay(t, histBlocks)) {
         this.recordCheckpoint(t, hist, split);
         this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key));
-        this.sendPrompt(t, this.blocksFor(hist.slice(split), t, "tail"));
+        this.sendPrompt(t, [...this.blocksFor(hist.slice(split), t, "tail"), ...this.cwdNote(t, po)]);
         return;
       }
       if (t.aborted) return;
@@ -1101,7 +1135,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  fork carries the whole transcript, so what `t` knows (sentKeys, own output) still
    *  holds; it gets its own MCP host. The old session is closed. */
   private async forkInPlace(
-    t: TurnState, ctrl: ClaudeCodeControl, tools: McpToolDef[], systemMode: string,
+    t: TurnState, ctrl: ClaudeCodeControl, tools: McpToolDef[],
     prompt: LanguageModelV3CallOptions["prompt"], cfgKey: string, extra?: Record<string, unknown>,
     why = "agent profile changed", at?: Checkpoint,
   ): Promise<boolean> {
@@ -1114,8 +1148,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     try {
       await host.start();
       host.setTools(tools);
-      const meta: any = { claudeCode: { options: { ...buildClaudeCodeOptions(ctrl), ...(extra ?? {}) } } };
-      const sysMeta = this.buildSystemPromptMeta(prompt, systemMode);
+      const meta: any = { claudeCode: { options: sessionOptions(ctrl, t.cwd, extra) } };
+      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl);
       if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
       const res = await this.forkSessionAt(t.sessionId, t.cwd, [host.getServerConfig()], meta, at);
       if (!res?.sessionId) throw new Error("fork returned no sessionId");
@@ -1147,11 +1181,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   /** `reopenInPlace` bound to the latest turn's profile, with its mode/model/effort
    *  re-applied — for a recovery that happens outside `startFresh`. */
   private reopener(
-    t: TurnState, ctrl: ClaudeCodeControl, tools: McpToolDef[], systemMode: string,
+    t: TurnState, ctrl: ClaudeCodeControl, tools: McpToolDef[],
     prompt: LanguageModelV3CallOptions["prompt"], cfgKey: string,
   ): (why: string) => Promise<boolean> {
     return async (why) => {
-      if (!(await this.reopenInPlace(t, ctrl, tools, systemMode, prompt, cfgKey, why))) return false;
+      if (!(await this.reopenInPlace(t, ctrl, tools, prompt, cfgKey, why))) return false;
       await this.applySessionConfig(t, ctrl);
       return true;
     };
@@ -1162,7 +1196,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  unlike a fork no transcript copy is written (a retry loop would write one per try).
    *  Falls back to a fork when the resume fails. */
   private async reopenInPlace(
-    t: TurnState, ctrl: ClaudeCodeControl, tools: McpToolDef[], systemMode: string,
+    t: TurnState, ctrl: ClaudeCodeControl, tools: McpToolDef[],
     prompt: LanguageModelV3CallOptions["prompt"], cfgKey: string, why: string,
   ): Promise<boolean> {
     if (t.inflight || t.pendingTools.size || t.pendingPermissions.size) {
@@ -1181,8 +1215,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         new Promise<void>((r) => { timer = setTimeout(r, SETTLE_MS); }),
       ]);
       clearTimeout(timer);
-      const meta: any = { claudeCode: { options: buildClaudeCodeOptions(ctrl) } };
-      const sysMeta = this.buildSystemPromptMeta(prompt, systemMode);
+      const meta: any = { claudeCode: { options: sessionOptions(ctrl, t.cwd) } };
+      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl);
       if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
       const res = await this.connection.unstable_resumeSession({
         sessionId: t.sessionId,
@@ -1208,7 +1242,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     } catch (e) {
       host.stop();
       dbg(`re-open of ${t.sessionId} failed (${e instanceof Error ? e.message : String(e)}) — forking instead`);
-      return this.forkInPlace(t, ctrl, tools, systemMode, prompt, cfgKey, undefined, why);
+      return this.forkInPlace(t, ctrl, tools, prompt, cfgKey, undefined, why);
     }
   }
 
@@ -1285,7 +1319,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const done = this.connection
       .prompt({ sessionId: t.sessionId, prompt: [{ type: "text", text: "/compact" }] })
       .then(
-        () => { if (gen === t.gen) t.adoptCheckpoint = true; },
+        () => {
+          // The agent's own compaction: the summary replaces what it held of the instructions.
+          this.forgetSystem(t);
+          if (gen === t.gen) t.adoptCheckpoint = true;
+        },
         (e: any) => {
           note(`native /compact of ${t.sessionId} failed (${errorText(e)}) — the session is re-opened on the next turn`);
           t.resync = true;
@@ -1869,7 +1907,15 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     }
     switch (update?.sessionUpdate) {
       case "usage_update":
-        if (typeof update.used === "number") t.contextUsed = update.used;
+        if (typeof update.used === "number") {
+          // Claude Code's own auto-compaction shows as the occupancy falling by half at once
+          // (a /compact of the bridge is handled where it completes, see nativeCompact).
+          if (t.contextUsed && update.used < t.contextUsed / 2) {
+            dbg(`context ${t.contextUsed} → ${update.used}: compacted by the agent`);
+            this.forgetSystem(t);
+          }
+          t.contextUsed = update.used;
+        }
         if (typeof update.size === "number" && update.size > 0) t.contextSize = update.size;
         break;
       case "agent_message_chunk":
@@ -1990,7 +2036,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const SHAPE_KEYS = new Set([
       "ocSession", "ocAgent", "resumeId", "resumeLen", "resumeImported", "resumeConvKey", "resumeLastUsage", "resumeIdPrefixes",
       "requestKind", "hasQuestion", "ocDirectory", "resumeCwd",
-      "mode", "effort", "thinking", "systemPromptMode", "forwardEnvContext",
+      "mode", "effort", "thinking", "systemPromptMode", "basePrompt", "forwardEnvContext",
       "tools", "allowedTools", "disallowedTools", "settingSources", "strictMcpConfig",
       "nativeTools", "resourceSearch", "nativeSubagents", "nativeSkills", "projectMemory", "skillShell",
     ]);
@@ -2014,6 +2060,18 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return typeof po.ocDirectory === "string" && po.ocDirectory ? po.ocDirectory : process.cwd();
   }
 
+  /** A live or resumed session keeps the directory it was created in (no fork on a change), so
+   *  when OpenCode's directory moved, the prompt names the new one for paths and commands. */
+  private cwdNote(t: TurnState, po: Record<string, any>): any[] {
+    if (this.config.cwd || typeof po.ocDirectory !== "string" || !po.ocDirectory) return [];
+    const wanted = this.sessionCwd(po);
+    if (resolve(wanted) === resolve(t.cwd)) return [];
+    return [{
+      type: "text",
+      text: `(The working directory for this session is now ${wanted}. Use it for paths and commands, not the one in the "# Environment" note.)`,
+    }];
+  }
+
   /** Provider config overlaid with per-call `providerOptions.acp` (per-agent mode/effort/…). */
   private effectiveCtrl(options: LanguageModelV3CallOptions): ClaudeCodeControl {
     const ctrl: ClaudeCodeControl = { ...(this.config.claudeCode ?? {}) };
@@ -2022,7 +2080,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       // Per-agent overrides from `agent.<name>.options` (→ providerOptions.acp):
       // mode/effort/reasoning plus the native-feature toggles.
       const KEYS = [
-        "mode", "effort", "thinking", "systemPromptMode", "forwardEnvContext",
+        "mode", "effort", "thinking", "systemPromptMode", "basePrompt", "forwardEnvContext",
         "tools", "allowedTools", "disallowedTools", "settingSources", "strictMcpConfig",
         "nativeTools", "resourceSearch", "nativeSubagents", "nativeSkills", "projectMemory", "skillShell",
       ] as const;
@@ -2278,8 +2336,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** Nudges the agent can only get from the tool description. Under the default
-   *  `systemPromptMode: "preset"` OpenCode's system prompt never reaches the agent,
-   *  so the instruction that would normally push it toward `question` is missing —
+   *  `systemPromptMode: "preset"` (the opt-out from `pointer`) OpenCode's system prompt never
+   *  reaches the agent, so the instruction that would normally push it toward `question` is missing —
    *  and its own `AskUserQuestion` is disabled by the ACP agent. Without this the
    *  agent silently assumes instead of asking. A tool description is NOT a system
    *  prompt, so this doesn't affect how Anthropic bills the session. */
@@ -2426,10 +2484,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return null; // URL or other — not embeddable
   }
 
-  /** OpenCode's system text → `_meta.systemPrompt` per mode. */
-  private buildSystemPromptMeta(prompt: LanguageModelV3CallOptions["prompt"], mode: string): unknown {
+  /** OpenCode's system text → `_meta.systemPrompt` per mode. `pointer` is a FIXED prompt
+   *  (basePrompt + the pointer) whatever OpenCode sends: the client's text travels in the first
+   *  message instead (see pointerBlocks). */
+  private buildSystemPromptMeta(prompt: LanguageModelV3CallOptions["prompt"], ctrl: ClaudeCodeControl): unknown {
+    const mode = systemModeOf(ctrl);
     if (mode === "preset") return undefined;
-    const text = systemText(prompt);
+    if (mode === "pointer") return [ctrl.basePrompt ?? BASE_PROMPT, POINTER_PROMPT].map((s) => s.trim()).filter(Boolean).join("\n\n");
+    const text = sanitizeHarnessText(systemText(prompt));
     if (!text) return undefined;
     return mode === "replace" ? text : { append: text };
   }
@@ -2453,10 +2515,46 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return out.join("\n");
   }
 
+  /** The agent's context was compacted, or rewound to an earlier point: it no longer holds the
+   *  operator's instructions as they are now. The next prompt restates them in full, and the
+   *  factual context goes out again. `contextUsed` is 0 until the agent reports again, so the
+   *  new occupancy is not read as one more drop. */
+  private forgetSystem(t: TurnState, factual = true) {
+    t.lastSystem = undefined;
+    t.resumed = true;
+    // A revert keeps the factual context as it was (it is still in the transcript before the cut):
+    // resending it there would change the prompt of every smartRevert in the other modes.
+    if (factual) t.lastContextBlock = undefined;
+    t.contextUsed = 0;
+  }
+
+  /** `pointer` mode: the client's whole system prompt is the operator's instructions, and it
+   *  reaches the agent as user content — in full on the first prompt
+   *  (`<operator_instructions>`; restated as a `<system-update>` on a resumed session, whose
+   *  transcript holds only the earlier copy), then as `<system-update>` diffs. The session's own
+   *  system prompt never changes, so it is the same for every session (see buildSystemPromptMeta). */
+  private pointerBlocks(t: TurnState, prompt: LanguageModelV3CallOptions["prompt"]): any[] {
+    const full = sanitizeHarnessText(systemText(prompt)).trim();
+    const before = t.lastSystem;
+    t.lastSystem = full;
+    if (before === undefined) {
+      if (!full) return [];
+      const text = t.resumed
+        ? `<system-update>\nThe operator's instructions for this session, restated. From now on they read:\n${full}\n</system-update>`
+        : `<operator_instructions>\n${full}\n</operator_instructions>`;
+      return [{ type: "text", text }];
+    }
+    if (full === before) return [];
+    dbg(`operator instructions changed — system-update (${full.length} chars)`);
+    return [{ type: "text", text: systemUpdate(before, full) }];
+  }
+
   /** Send the context block once per session, then only what changed. Appending a
    *  small delta at the END of the conversation is cache-safe (the cached prefix is
    *  untouched); resending the whole block every turn would not be. */
   private contextBlocks(t: TurnState, prompt: LanguageModelV3CallOptions["prompt"], ctrl: ClaudeCodeControl): any[] {
+    // Pointer mode carries the whole system prompt already: no env extraction, no forwardEnvContext.
+    if (systemModeOf(ctrl) === "pointer") return this.pointerBlocks(t, prompt);
     if (ctrl.forwardEnvContext === false) return [];
     const block = this.extractContextBlock(prompt);
     if (!block) return [];

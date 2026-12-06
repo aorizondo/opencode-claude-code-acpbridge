@@ -16,10 +16,18 @@ export { ACPModelView };
 
 export { createFakeAgent };
 
-/** Model wired to a fresh fake agent. */
-export function setup({ modelId = "claude-code", claudeCode = {}, agent: agentOpts } = {}) {
+/** Model wired to a fresh fake agent. `cwd: null` sets no provider cwd, so each session works
+ *  in its OpenCode directory (`ocDirectory`). The provider's default system prompt mode is
+ *  `pointer`; the suites written for `preset` get it here, and a `claudeCode` entry overrides
+ *  it. `systemPromptMode: null` leaves the provider's own default in place. */
+export function setup({
+  modelId = "claude-code", claudeCode = {}, agent: agentOpts, cwd = process.cwd(), systemPromptMode = "preset",
+} = {}) {
   const agent = createFakeAgent(agentOpts);
-  const model = new ACPOrchestratorModel({ command: "fake", modelId, claudeCode, transport: agent.transport, cwd: process.cwd() });
+  const cc = systemPromptMode === null ? claudeCode : { systemPromptMode, ...claudeCode };
+  const config = { command: "fake", modelId, claudeCode: cc, transport: agent.transport };
+  if (cwd !== null) config.cwd = cwd;
+  const model = new ACPOrchestratorModel(config);
   return { agent, model, done: () => { model.cleanup(); agent.close(); } };
 }
 

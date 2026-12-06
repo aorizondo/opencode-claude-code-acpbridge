@@ -104,25 +104,36 @@ export interface ClaudeCodeControl {
   // ---- system prompt ----
   /**
    * How OpenCode's system prompt is forwarded to the agent (via `_meta.systemPrompt`):
-   *  - `"preset"` (default): ignore OpenCode's system; the agent uses only the
-   *    `claude_code` preset. This keeps usage on your **subscription** — forwarding
-   *    OpenCode's system makes Anthropic classify the session as a third-party app
-   *    and bill it as *extra usage*. Tools are still orchestrated via MCP; the agent
-   *    just behaves as native Claude Code rather than following OpenCode's instructions.
+   *  - `"pointer"` (default): every session runs under ONE fixed system prompt —
+   *    `basePrompt` plus a pointer (see base-prompt.ts) — so the sessions share one cache
+   *    prefix and it stays on the **subscription**. OpenCode's whole system prompt travels in
+   *    the first user message, inside `<operator_instructions>`; later changes arrive as
+   *    `<system-update>` diffs. Full OpenCode fidelity.
+   *  - `"preset"` (opt-out): ignore OpenCode's system; the agent uses only the
+   *    `claude_code` preset. OpenCode's instructions never reach the agent, so it behaves as
+   *    native Claude Code. Tools are still orchestrated via MCP. Subscription as well.
    *  - `"append"`: keep Claude Code's preset and append OpenCode's system (full
    *    OpenCode fidelity, but billed as **extra usage**).
    *  - `"replace"`: use OpenCode's system as the whole system prompt (also *extra usage*).
    */
-  systemPromptMode?: "append" | "replace" | "preset";
+  systemPromptMode?: "append" | "replace" | "preset" | "pointer";
+  /**
+   * The base of `systemPromptMode: "pointer"`'s fixed system prompt: Claude Code's own
+   * instructions without what does not apply here. Default: `BASE_PROMPT`. `""` sends the
+   * pointer alone.
+   */
+  basePrompt?: string;
   /**
    * Forward the FACTUAL part of OpenCode's system prompt (its `<env>` block —
    * working directory, workspace root, git, platform, date — and
    * `<available_references>`) to the agent as user context. Default `true`.
    *
-   * Under `systemPromptMode: "preset"` the system prompt itself never reaches the
-   * agent, so without this it works without knowing where it is. Only factual
-   * blocks travel — never OpenCode's behavioural instructions — so this keeps the
-   * session on the subscription. Sent in full once per session, then as deltas.
+   * Applies to `preset`, `append` and `replace` only: under `preset` the system prompt
+   * itself never reaches the agent, so without this it works without knowing where it
+   * is. Only factual blocks travel — never OpenCode's behavioural instructions — so this
+   * keeps the session on the subscription. Sent in full once per session, then as deltas.
+   * Under `pointer` the whole system prompt travels in the first message instead, `<env>`
+   * included, so this is not used.
    */
   forwardEnvContext?: boolean;
   /**

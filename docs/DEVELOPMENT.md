@@ -87,14 +87,17 @@ conversation**.
   session throws away Claude's prompt cache, which lives and dies with it, so it is recreated
   as rarely as possible:
   - `systemKey` only counts **if the system prompt actually travels**. With
-    `systemPromptMode: "preset"` (the default) it doesn't, so switching agents in OpenCode
-    recreates nothing.
+    `systemPromptMode: "preset"` (the opt-out) it doesn't, so switching agents in OpenCode
+    recreates nothing. `pointer` (the default) is fixed as well: its key is the mode name plus
+    the base prompt's hash, so OpenCode's system changes never recreate a pointer session; they
+    arrive as a `<system-update>`, and another `basePrompt` is a new session.
   - `toolsKey` doesn't recreate either: a different tool set is applied live with an MCP
     `notifications/tools/list_changed`.
   - `cfgKey` is the full **creation profile**: `buildClaudeCodeOptions` without model and
     effort, plus `systemPromptMode`. When it changes (an agent with other native tools), the
     session is **forked** (`unstable_forkSession` with the new `_meta`, `forkInPlace`) instead
-    of recreated.
+    of recreated. The working directory (`PWD`, set by `sessionOptions`) is not part of it:
+    a directory change never forks.
   - A different acp model is applied with `unstable_setSessionModel`. There is **one**
     orchestrator (one agent process) for every model of the provider; each model id is an
     `ACPModelView` over it (`factory.ts`).
@@ -120,9 +123,13 @@ conversation**.
   while tool calls arrive over the host's TCP socket, with no guaranteed order. When a tool
   call closes the stream, whatever keeps arriving is **buffered** and flushed into the
   continuation stream instead of being lost.
-- **Factual context** (`contextBlocks`): with `preset`, OpenCode's system prompt never reaches
+- **Factual context** (`contextBlocks`): with `preset` (the opt-out), OpenCode's system prompt never reaches
   the agent. So its `<env>` block (and `<available_references>`) is forwarded as **user**
-  content: in full the first time, then only the changes.
+  content: in full the first time, then only the changes. In `pointer` mode the whole system
+  prompt goes instead (`pointerBlocks`): `<operator_instructions>` on the first prompt, then
+  `<system-update>` diffs; a resumed session gets it restated once, as a `<system-update>`. After
+  the agent's own compaction (or a bridge `/compact`) and after a live revert fork, `forgetSystem`
+  makes the next prompt restate it, since the agent's context no longer holds the current copy.
 - **`effectiveCtrl(options)`**: merges `config.claudeCode` with `providerOptions.acp`
   (per-agent or per-call mode, effort, thinking, systemPromptMode and the native toggles).
 - **`applySessionConfig`**: applies the model (`unstable_setSessionModel`), the `mode`
@@ -367,8 +374,8 @@ Robustness:
 
 ### Billing (subscription vs extra usage)
 Anthropic classifies the session by its **system prompt**. Forwarding OpenCode's
-(`append`/`replace`) makes it a third-party app, billed as *extra usage*. With `preset` (the
-default) it's the official `claude_code` preset, so it counts against the **subscription**.
+(`append`/`replace`) makes it a third-party app, billed as *extra usage*. With `pointer` (the default) or `preset`
+(the opt-out) it stays on the **subscription**.
 This was established empirically (`scripts/verify-billing.mjs`); see the billing section of
 the README.
 
@@ -484,8 +491,10 @@ building config, `setSessionMode`) spend no tokens.
   Override with `ACP_RUNTIME_NODE`.
 - **Isolated config dir needs the credentials link.** An empty dir breaks auth, so
   `~/.claude/.credentials.json` is **linked** in.
-- **`systemPromptMode: "preset"` by default.** Any other mode forwards OpenCode's system prompt
-  and triggers *extra usage*.
+- **`systemPromptMode: "pointer"` by default.** `pointer` keeps one fixed system prompt and carries
+  the client's text in the first message (README, Billing). Only `append` and `replace` forward
+  OpenCode's system prompt and trigger *extra usage*; `preset` is the opt-out, and the suites written
+  for it set it explicitly (`setup()` in `test/helpers.mjs` does).
 - **EPIPE hardening.** When the agent closes (e.g. after an API error), sockets and pipes raise
   EPIPE. This is handled in `model.ts`, `discover.ts`, `mcp-host.ts` and `mcp-runtime.ts`.
 - **The `default` model.**

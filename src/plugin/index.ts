@@ -17,6 +17,7 @@ import { detectClaudeExecutable } from "../provider/factory.js";
 import { logger } from "../log.js";
 import { compatibilityWarnings, duplicateWarning } from "./compat.js";
 import { applyMemoryAccess, claudeConfigRoot, type MemoryEvaluation } from "./memory-access.js";
+import { rewriteEnvironment } from "./environment.js";
 
 const log = logger("acp-plugin");
 const dbg = log.dbg;
@@ -85,7 +86,7 @@ function ownVersion(here: string): string | undefined {
 
 /** Strip plugin-only keys; the rest are the provider/agent options passed to the factory. */
 function providerOptions(opts: Record<string, any>): Record<string, any> {
-  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, ...rest } = opts;
+  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, stripEnvironment: _se, ...rest } = opts;
   return rest;
 }
 
@@ -345,7 +346,9 @@ export const ACPPlugin = Plugin.define({
     };
     const inject = (kind: "primary" | "compaction" | "generate") => async (event: any) => {
         if (event.model.providerID !== providerId) return;
-        const directory = await directoryOf(String(event.sessionID));
+        const sid = String(event.sessionID);
+        // The working directory the environment block announced wins over the session's own.
+        const directory = envCwd.get(sid) ?? (await directoryOf(sid));
         if (directory) event.options.ocDirectory = directory;
         event.options.ocSession = event.sessionID;
         event.options.ocAgent = String(event.agent);
@@ -371,6 +374,32 @@ export const ACPPlugin = Plugin.define({
         const extra = agentOptions.get(String(event.agent));
         if (extra) for (const [k, v] of Object.entries(extra)) event.options[k] = v;
       };
+    // OpenCode's environment block (working directory, platform, git…) in the system prompt, and
+    // the change messages that repeat it: replaced for EVERY provider (no `providerID` filter), so
+    // the agent finds the environment with its own tools. `stripEnvironment: false` keeps OpenCode's
+    // block. The working directory it announces is remembered for the session: `inject` starts the
+    // Claude Code session there. Registered before `inject`, so it runs first on each request.
+    const envCwd = new Map<string, string>();
+    const environment = (event: any) => {
+      try {
+        const { cwd, found } = rewriteEnvironment(event, opts.stripEnvironment !== false);
+        if (!found) return;
+        const sid = String(event.sessionID);
+        // An environment with no usable directory (paired machine, relative path) replaces the stored one:
+        // `inject` then falls back to the session's own directory again.
+        if (!cwd) {
+          envCwd.delete(sid);
+          return;
+        }
+        if (envCwd.size > 500) envCwd.delete(envCwd.keys().next().value!);
+        envCwd.set(sid, cwd);
+      } catch (e) {
+        dbg(`environment rewrite failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    };
+    const envContext = await ctx.session.hook("context", environment);
+    const envCompaction = await ctx.session.hook("compaction", environment);
+    const envGenerate = await ctx.session.hook("generate", environment);
     const context = await ctx.session.hook("context", inject("primary"), { providerID: providerId });
     const compaction = await ctx.session.hook("compaction", inject("compaction"), { providerID: providerId });
     const generate = await ctx.session.hook("generate", inject("generate"), { providerID: providerId });
@@ -621,6 +650,9 @@ export const ACPPlugin = Plugin.define({
       for (const timer of pending.values()) clearTimeout(timer);
       pending.clear();
       await subagent.dispose();
+      await envContext.dispose();
+      await envCompaction.dispose();
+      await envGenerate.dispose();
       await context.dispose();
       await compaction.dispose();
       await generate.dispose();

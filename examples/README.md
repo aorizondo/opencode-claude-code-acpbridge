@@ -25,8 +25,10 @@ into `opencode.json` at the root of a project. Merge it with what you already ha
 | [`08-permission-bridge.jsonc`](08-permission-bridge.jsonc) | **Permission bridge**: rules per native Claude Code tool. | `agents.*.permissions` with native tool names |
 
 Notes for all of them:
-- **Billing.** The default `systemPromptMode: "preset"` keeps usage on your Claude
-  **subscription** (no extra usage). Change it only if you accept *extra usage*.
+- **Billing.** The default `systemPromptMode: "pointer"` (OpenCode's instructions in the first
+  message, a fixed system prompt) and the opt-out `"preset"` keep usage on your Claude
+  **subscription** (no extra usage). With `append`/`replace` OpenCode's system prompt becomes the
+  system prompt: check it with `scripts/verify-override-billing.mjs` before relying on it.
 - **Logs and caches.**
   - Debug logs: `ACP_DEBUG=1 opencode run …`. A daily log is written by default (`ACP_LOG=0` turns it off) to
     `~/.acp-model-provider/logs/`.

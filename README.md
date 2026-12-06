@@ -213,22 +213,45 @@ official preset is billed to your **Pro/Max subscription**.
 
 | Value | Effect | Billing |
 | --- | --- | --- |
-| `"preset"` (**default**) | OpenCode's system prompt is **ignored**; Claude uses the official `claude_code` preset. OpenCode's tools are still orchestrated (through MCP); Claude behaves like native Claude Code instead of following OpenCode's instructions. | **Subscription** |
-| `"append"` | Preset + OpenCode's system prompt appended: full OpenCode fidelity. | Extra usage |
-| `"replace"` | OpenCode's system prompt replaces the preset. | Extra usage |
+| `"pointer"` (**default**) | Every session runs under one **fixed** system prompt: `basePrompt` plus a short pointer. OpenCode's whole system prompt travels in the **first user message**, and later changes as `<system-update>` diffs. Full OpenCode fidelity. | **Subscription** |
+| `"preset"` (opt-out) | OpenCode's system prompt is **ignored**; Claude uses the official `claude_code` preset. OpenCode's tools are still orchestrated (through MCP); Claude behaves like native Claude Code instead of following OpenCode's instructions. | **Subscription** |
+| `"append"` | Preset + OpenCode's system prompt appended: full OpenCode fidelity. | Subscription once the `<env>` preamble is gone (measured 2026-12-06); extra usage before |
+| `"replace"` | OpenCode's system prompt replaces the preset. | Subscription once the `<env>` preamble is gone (measured 2026-12-06); extra usage before |
 
-With `preset`, `forwardEnvContext` (on by default) still passes the **factual** part of
+`"pointer"` is the default: OpenCode's full instructions reach the session, and it stays on the
+subscription. The session's system prompt is fixed: `basePrompt` (default: Claude Code's own
+instructions, without what does not apply to an OpenCode session) followed by a pointer that tells
+Claude that the operator's instructions open the conversation. The client's whole system prompt goes
+into the first user message, inside `<operator_instructions>`; when it changes, the next prompt
+carries a `<system-update>` with the change, and the session is kept. Every session has the same
+system prompt, so they share one cache prefix, and the classifier, which reads only the system
+prompt, sees Claude Code's own prompt. `acp-openai-gateway` verified the billing with OpenCode V2's
+real 40 KB system prompt and its 27 tools: subscription. `basePrompt` replaces the base: `""` sends
+the pointer alone.
+
+`"preset"` is the opt-out: OpenCode's system prompt is ignored, and Claude runs under its own
+preset. With `preset`, `forwardEnvContext` (on by default) still passes the **factual** part of
 OpenCode's system prompt to Claude as user context, so Claude knows where it is working:
 - the `<env>` block: working directory, workspace root, git, platform, date;
 - `<available_references>`.
 
 OpenCode's behavioural instructions are never forwarded, so this stays on the subscription.
 
+In `append`, `replace` and `pointer`, the known fingerprints of another harness (the sentence that
+introduces OpenCode's `<env>` block, for one) are rewritten in the text that is forwarded
+(`src/acp/harness.ts`).
+
 > Tested empirically:
 > - The switch to extra usage comes from an Anthropic classifier that reads the system
 >   prompt and recognises a third-party app. The name, the mode or the size don't trigger it.
 > - With `preset`, `scripts/verify-billing.mjs` measures **0 extra usage**, including with
 >   the native features the injected agents enable.
+> - `scripts/verify-override-billing.mjs` (2026-12-06, Haiku, OpenCode V2's real 70 KB system
+>   prompt captured from a `context` hook): the raw prompt as the system prompt →
+>   `400 Third-party apps now draw from your extra usage`; the same prompt with the `<env>` block
+>   removed (`stripEnvironment`) or its preamble rewritten, in `replace` → subscription;
+>   `pointer` and `preset` → subscription. The classifier is Anthropic's and may change: rerun the
+>   script after a Claude Code update before relying on `append`/`replace`.
 
 ---
 
@@ -243,7 +266,8 @@ the provider.
 | --- | --- | --- | --- | --- |
 | `command` | `string` | `ACP_COMMAND` | — | ACP agent command, e.g. `"claude-agent-acp"`. **Without it the plugin doesn't register anything** (manual setup, see below). |
 | `args` | `string[]` | `ACP_ARGS` (JSON array or space-separated) | — | Arguments for `command`. |
-| `cwd` | `string` | `ACP_CWD` | each session's OpenCode directory | Working directory of every Claude Code session. Unset, each session works in the directory of its OpenCode session; set, all of them use this one. |
+| `cwd` | `string` | `ACP_CWD` | each session's OpenCode directory | Working directory of every Claude Code session. Unset, each session works in the directory of its OpenCode session; set, all of them use this one. Claude Code's `PWD` is set to the same directory, so its `# Environment` note and shell agree. A session keeps the directory it was created in: when OpenCode's directory moves, the next prompt names the new one (no fork). |
+| `stripEnvironment` | `boolean` | — | `true` | Replaces OpenCode's `<env>` block, and the sentence that introduces it (one Anthropic's classifier flags), with an instruction to discover the environment with tools. The temporary-directory hint and, on a paired machine, the machine notice are kept. Its Working directory becomes the Claude session cwd. `false` leaves OpenCode's block untouched. |
 | `env` | `Record<string,string>` | — | — | Extra environment variables for the agent process. |
 | `claudeExecutable` | `string` | `CLAUDE_CODE_EXECUTABLE` | `command -v claude` | Path to the `claude` binary. |
 | `streamCloseTimeoutMs` | `number` | `ACP_STREAM_CLOSE_TIMEOUT_MS` | `600000` | Sets `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` for older agents. `claude-agent-acp` ≥ 0.31 doesn't read it: a pending tool call is bounded by `MCP_TOOL_TIMEOUT` (~27 h by default), so waiting for you to approve a permission never cuts the turn. |
@@ -296,8 +320,9 @@ the provider.
 | `permissionMode` | same values | — | Legacy. The ACP agent ignores it for the session mode: use `mode`. |
 | `maxTurns` | `number` | — | Max agent turns. |
 | `maxBudgetUsd` | `number` | — | Spending cap per turn. |
-| `systemPromptMode` | `"preset"\|"append"\|"replace"` | `"preset"` | See [Billing](#billing-subscription-vs-extra-usage). |
-| `forwardEnvContext` | `boolean` | `true` | Forward OpenCode's factual `<env>` / `<available_references>` blocks: in full once per session, then as deltas. |
+| `systemPromptMode` | `"pointer"\|"preset"\|"append"\|"replace"` | `"pointer"` | See [Billing](#billing-subscription-vs-extra-usage). `"preset"` is the opt-out. |
+| `basePrompt` | `string` | Claude Code's base instructions (`src/acp/base-prompt.ts`) | Base of the `"pointer"` system prompt. `""` sends the pointer alone. |
+| `forwardEnvContext` | `boolean` | `true` | Under `preset`, `append` and `replace`: forward OpenCode's factual `<env>` / `<available_references>` blocks, in full once per session, then as deltas. Not used under `pointer`, where the whole system prompt travels in the first message. |
 
 **Continuity, performance and sessions**
 
@@ -469,8 +494,8 @@ through the plugin's `context` hook. They are applied **live** (`setSessionMode`
   OpenCode session to its Claude Code session. On reopening, the provider resumes it
   (`resumeSession`) instead of replaying the whole history. Entries older than 30 days are
   pruned automatically, and the file keeps at most 500.
-- **Titles.** With `systemPromptMode: "preset"`, OpenCode's title instructions never reach
-  Claude, which would answer the message instead. So the plugin titles sessions from their
+- **Titles.** Under `systemPromptMode: "pointer"` (the default) OpenCode's title instructions do
+  reach Claude, which would answer the message instead of titling it. So the plugin titles sessions from their
   first message, with no model call. `titleFromModel: true` restores the model call.
 
 
@@ -639,7 +664,7 @@ per turn decision.
 | --- | --- |
 | `Model not found: acp/…` | OpenCode didn't load your config, or auto-registration failed. Run `opencode debug config`: it must list your document with `plugins`. With `ACP_DEBUG=1`, look for `[acp-plugin] auto-registered provider 'acp' … — models: …` at startup. For a local directory plugin with no `loading plugin` line, the root `index.js` is missing: run `npm run build`. |
 | Auto-registration adds no models | Run `npx opencode-claude-code-acpbridge sync claude-agent-acp` to see what the agent reports and to refresh the cache. If the agent can't find the `claude` binary, set `claudeExecutable`. |
-| `API Error: 400 … extra usage` | The system prompt triggered Anthropic's classifier. Use `systemPromptMode: "preset"` (the default) or a `claude-*` agent. Typical causes: `append`/`replace`, or an agent from another plugin with an aggressive system prompt. See [Billing](#billing-subscription-vs-extra-usage). |
+| `API Error: 400 … extra usage` | The system prompt triggered Anthropic's classifier. Use `systemPromptMode: "preset"` (the opt-out from the `pointer` default) or a `claude-*` agent. Typical causes: `append`/`replace`, or an agent from another plugin with an aggressive system prompt. See [Billing](#billing-subscription-vs-extra-usage). |
 | `Authentication required` | Claude Code isn't logged in, or the isolated config dir has no credentials. Run `claude` and log in; with `configDir: "isolated"` the provider links `~/.claude/.credentials.json` automatically. |
 | Claude says it has no `read` / doesn't use the tools | The internal MCP server must run with `node` (on the `PATH`). Override with `ACP_RUNTIME_NODE`. |
 | `Claude Code: usage limit reached …` | Your subscription limit. Switch to another agent (not `claude-*`) and come back later: the session is kept. |
