@@ -610,9 +610,20 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         // Text/thinking that arrived while the stream was closed goes out FIRST, in
         // order, so nothing the agent said before calling the tool is lost.
         this.flushPending(t);
+        // Tools, instructions or directory OpenCode changed since the last step: the live
+        // session takes them before the results go back (see applyMidTurnChanges).
+        const changed = await this.applyMidTurnChanges(t, options, continuation.extras.length > 0);
+        // Cancelled while the agent re-fetched the tools: abortTurn already ran and rejected the
+        // pending calls. Nothing more goes out; the stream is closed unless the cancel closed it.
+        if (changed.stale) {
+          try { controller.close(); } catch { /* already cancelled */ }
+          return;
+        }
         this.decide(options, {
           decision: "continuation", session: t.sessionId,
           results: continuation.results.map((r) => r.toolCallId), extras: continuation.extras.length,
+          ...(changed.toolsChanged ? { toolsChanged: true } : {}),
+          ...(changed.sysBlocks.length ? { systemUpdate: true } : {}),
         });
         // Steered message / update: queued into the RUNNING turn, exactly like typing
         // while Claude Code works (claude-agent-acp `promptQueueing`). The original
@@ -621,7 +632,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         // Keep the registry in step mid-turn too: a restart now resumes right here
         // instead of replaying every tool round-trip since the user's message.
         this.persistLink(t, t.sentKeys.length, t.sentAnchors);
-        const extraBlocks = continuation.extras.length ? this.midTurnBlocks(t, continuation.extras) : [];
+        const extraBlocks = [
+          ...changed.sysBlocks,
+          ...(continuation.extras.length ? this.midTurnBlocks(t, continuation.extras) : []),
+        ];
         const results = continuation.results;
         const lastTool = results.map((r) => !t.pendingPermissions.has(r.toolCallId)).lastIndexOf(true);
         const piggyback = extraBlocks.length > 0 && !this.promptQueueing && lastTool >= 0;
@@ -760,9 +774,19 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         // rather than forcing a new one.
         if (t.toolsKey !== toolsKey) {
           t.host.setTools(tools);
-          t.host.notifyToolsChanged();
           t.toolsKey = toolsKey;
-          dbg(`tools changed (${tools.length}) — refreshed in place, session kept`);
+          const runtime = t.host.hasRuntime;
+          // A cancel while the agent re-fetches reaches this turn only through `ref`, so it is
+          // set for the wait. `t.aborted` may already be true from an earlier cancel: compare it.
+          const wasAborted = t.aborted;
+          ref.t = t;
+          const fetched = await t.host.notifyToolsChanged();
+          ref.t = null;
+          if (this.sessions.get(t.key) !== t || (t.aborted && !wasAborted)) {
+            try { controller.close(); } catch { /* already cancelled */ }
+            return;
+          }
+          dbg(`tools changed (${tools.length}) — refreshed in place, session kept${fetched ? "" : runtime ? " — agent did not re-fetch in time" : " — no runtime connected"}`);
         }
         let cls = this.classify(t, hist, keys, ctrl, options);
         // v2: OpenCode's checkpoint replaced the history. Keep the session: either it
@@ -2596,6 +2620,48 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (!changed.length) return [];
     dbg(`context delta (${changed.length} line(s))`);
     return [{ type: "text", text: `<context_update>\n${changed.join("\n")}\n</context_update>` }];
+  }
+
+  /** OpenCode can change its tools, instructions or directory between two steps of a tool loop
+   *  (an MCP server connects, a skill loads, the operator edits the prompt). The live session takes
+   *  a changed tool set before the results go back (the agent re-fetches it first). In `pointer`
+   *  mode a changed instruction text rides along as a `<system-update>`; the other modes apply it
+   *  from the next turn. A live session cannot move directory: the new one applies to the next.
+   *  `hasExtras`: the step carries user messages. Without them a finished prompt (`doneResp`) must
+   *  not get a diff: it would start an agent turn nobody asked for; the next user turn sends it.
+   *  `stale`: the turn was cancelled while the agent re-fetched; the caller sends nothing. */
+  private async applyMidTurnChanges(
+    t: TurnState,
+    options: LanguageModelV3CallOptions,
+    hasExtras: boolean,
+  ): Promise<{ toolsChanged: boolean; sysBlocks: any[]; stale?: boolean }> {
+    let toolsChanged = false;
+    if (options.tools !== undefined) {
+      const tools = this.convertTools(options.tools);
+      const toolsKey = tools.map((x) => x.name).sort().join(",");
+      if (toolsKey !== t.toolsKey) {
+        t.host.setTools(tools);
+        t.toolsKey = toolsKey;
+        const runtime = t.host.hasRuntime;
+        const fetched = await t.host.notifyToolsChanged();
+        dbg(`tools changed mid-turn (${tools.length}) — refreshed in place${fetched ? "" : runtime ? " — agent did not re-fetch in time" : " — no runtime connected"}`);
+        // Cancelled meanwhile: abortTurn ran (it sets `aborted` and drops the controller).
+        if (this.sessions.get(t.key) !== t || t.aborted) return { toolsChanged, sysBlocks: [], stale: true };
+        toolsChanged = true;
+      }
+    }
+    const po = this.providerOptions(options);
+    if (!this.config.cwd && typeof po.ocDirectory === "string" && po.ocDirectory && resolve(po.ocDirectory) !== resolve(t.cwd)) {
+      dbg(`working directory changed mid-turn (${t.cwd} → ${po.ocDirectory}) — kept for this session, applies to the next one`);
+    }
+    let sysBlocks: any[] = [];
+    const pointer = t.systemKey.startsWith("pointer:") || systemModeOf(this.effectiveCtrl(options)) === "pointer";
+    if (pointer) {
+      if (t.lastSystem !== undefined && (hasExtras || !t.doneResp)) sysBlocks = this.pointerBlocks(t, options.prompt);
+    } else if (t.systemKey !== "preset" && t.systemKey !== hashText(systemText(options.prompt))) {
+      dbg(`operator instructions changed mid-turn — applied from the next turn`);
+    }
+    return { toolsChanged, sysBlocks };
   }
 
   /** What OpenCode appended after the results of a continuation, as prompt blocks:

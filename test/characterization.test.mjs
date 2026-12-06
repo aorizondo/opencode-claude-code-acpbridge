@@ -66,6 +66,79 @@ test("KEEP: a changed tool set is applied in place (tools/list_changed), no new 
   } finally { done(); }
 });
 
+const EXTRA = { type: "function", name: "webfetch", description: "Fetch a URL", inputSchema: { type: "object", properties: { url: { type: "string" } } } };
+
+test("KEEP: a tool set changed mid-turn is re-fetched by the agent before the tool result goes back", async () => {
+  const { agent, model, done } = setup({ agent: { lazyTools: true } });
+  try {
+    const hist = [SYS, user("tarea")];
+    const t1 = await first(agent, model, hist, { session: "ses_m1" });
+    const tool = agent.callTool(t1.sid, "read", { path: "a.txt" });
+    let answered = false;
+    tool.then(() => { answered = true; });
+    const [c] = callsOf(await t1.r.done);
+    const r2 = run(model, opts([...hist, asst(call(c.toolCallId, "read", { path: "a.txt" })), result(c.toolCallId, "read", "LISTO")], { session: "ses_m1", tools: [...TOOLS, EXTRA] }));
+    const n = await agent.next("mcp-notification", (e) => e.sessionId === t1.sid);
+    assert.equal(n.method, "notifications/tools/list_changed");
+    await sleep(50);
+    assert.equal(answered, false, "the result waits until the agent has fetched the new list");
+    const listed = await agent.listTools(t1.sid);
+    assert.ok(listed.tools.some((x) => x.name === "webfetch"));
+    assert.equal((await tool).content[0].text, "LISTO");
+    assert.equal(await agent.none("newSession"), null);
+    assert.ok((await decisions("ses_m1")).some((d) => d.decision === "continuation" && d.toolsChanged));
+    await reply(agent, t1.sid, r2, "R");
+  } finally { done(); }
+});
+
+test("KEEP: an unchanged tool set and system mid-turn push nothing to the agent", async () => {
+  const { agent, model, done } = setup();
+  try {
+    const hist = [SYS, user("tarea")];
+    const t1 = await first(agent, model, hist, { session: "ses_m2" });
+    const tool = agent.callTool(t1.sid, "read", { path: "a.txt" });
+    const [c] = callsOf(await t1.r.done);
+    const r2 = run(model, opts([...hist, asst(call(c.toolCallId, "read", { path: "a.txt" })), result(c.toolCallId, "read", "LISTO")], { session: "ses_m2" }));
+    assert.equal((await tool).content[0].text, "LISTO");
+    assert.equal(await agent.none("mcp-notification"), null);
+    await reply(agent, t1.sid, r2, "R");
+  } finally { done(); }
+});
+
+test("KEEP: tools changed at the start of a user turn: the prompt waits until the agent has fetched them", async () => {
+  const { agent, model, done } = setup({ agent: { lazyTools: true } });
+  try {
+    const t1 = await first(agent, model, [SYS, user("hola")], { session: "ses_m3" });
+    await reply(agent, t1.sid, t1.r, "R1");
+    const r2 = run(model, opts([SYS, user("hola"), asst("R1"), user("dos")], { session: "ses_m3", tools: [...TOOLS, EXTRA] }));
+    const n = await agent.next("mcp-notification", (e) => e.sessionId === t1.sid);
+    assert.equal(n.method, "notifications/tools/list_changed");
+    assert.equal(await agent.none("prompt"), null, "no prompt before the agent has fetched the new list");
+    await agent.listTools(t1.sid);
+    const p2 = await agent.next("prompt", (e) => e.sessionId === t1.sid);
+    assert.match(p2.text, /dos/);
+    await reply(agent, t1.sid, r2, "R2");
+  } finally { done(); }
+});
+
+test("KEEP: a cancel while the agent re-fetches the tools at the start of a turn sends no prompt", async () => {
+  const { agent, model, done } = setup({ agent: { lazyTools: true } });
+  try {
+    const t1 = await first(agent, model, [SYS, user("hola")], { session: "ses_m4" });
+    await reply(agent, t1.sid, t1.r, "R1");
+    const { stream } = await model.doStream(opts([SYS, user("hola"), asst("R1"), user("dos")], { session: "ses_m4", tools: [...TOOLS, EXTRA] }));
+    const reader = stream.getReader();
+    await agent.next("mcp-notification", (e) => e.sessionId === t1.sid);
+    await reader.cancel(); // the agent has not called tools/list yet
+    await agent.listTools(t1.sid);
+    assert.equal(await agent.none("prompt"), null);
+    const r3 = run(model, opts([SYS, user("hola"), asst("R1"), user("dos"), asst("x"), user("tres")], { session: "ses_m4", tools: [...TOOLS, EXTRA] }));
+    const p3 = await agent.next("prompt", (e) => /tres/.test(e.text));
+    assert.equal(p3.sessionId, t1.sid);
+    await reply(agent, t1.sid, r3, "R2");
+  } finally { done(); }
+});
+
 test("KEEP: a tool-less call (title/summary) gets its own session and does not evict the conversation", async () => {
   const { agent, model, done } = setup();
   try {

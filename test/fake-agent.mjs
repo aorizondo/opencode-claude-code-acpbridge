@@ -65,9 +65,11 @@ class McpClient {
 }
 
 /**
- * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number }} [opts]
+ * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean }} [opts]
  *  promptQueueing (default true) mirrors claude-agent-acp 0.31: a prompt sent while
  *  another is running resolves the running one with `end_turn` and takes over.
+ *  lazyTools (default false): on `tools/list_changed` the agent does not re-fetch the list;
+ *  the test calls `listTools(sid)` itself.
  */
 export function createFakeAgent(opts = {}) {
   const queueing = opts.promptQueueing ?? true;
@@ -84,7 +86,11 @@ export function createFakeAgent(opts = {}) {
     sessions.set(sessionId, s);
     const server = (params.mcpServers ?? [])[0];
     if (server) {
-      s.mcp = new McpClient(server, (n) => emit({ type: "mcp-notification", sessionId, method: n.method }));
+      s.mcp = new McpClient(server, (n) => {
+        emit({ type: "mcp-notification", sessionId, method: n.method });
+        // Claude Code re-fetches the list on list_changed; `lazyTools` leaves the fetch to the test.
+        if (n.method === "notifications/tools/list_changed" && !opts.lazyTools) s.mcp.request("tools/list", {}).catch(() => {});
+      });
       await s.mcp.init();
     }
     emit({ type, sessionId, meta: params._meta, params });

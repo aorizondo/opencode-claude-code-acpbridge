@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setup, opts, run, sys, user, asst } from "./helpers.mjs";
+import { setup, opts, run, sys, user, asst, call, result, callsOf, TOOLS } from "./helpers.mjs";
 
 const { BASE_PROMPT, POINTER_PROMPT } = await import("../dist/acp/base-prompt.js");
 const { hashText } = await import("../dist/provider/history.js");
@@ -288,6 +288,31 @@ test("registry fork: a revert after a restart restates the instructions, even wh
   } finally { n.done(); }
 });
 
+test("pointer: a cancel while the agent re-fetches the tools sends nothing; the instructions still reach the next turn", async () => {
+  const { agent, model, done } = setup({ agent: { lazyTools: true }, claudeCode: POINTER });
+  try {
+    const TOOLS_EXTRA = [...TOOLS, { type: "function", name: "webfetch", description: "Fetch a URL", inputSchema: { type: "object", properties: {} } }];
+    const hist = [sys("Base rules."), user("tarea")];
+    const t1 = await first(agent, model, hist, { session: "ses_p24" });
+    const tool = agent.callTool(t1.sid, "bash", { command: "make" });
+    tool.catch(() => {}); // the cancel rejects the pending call
+    const [c] = callsOf(await t1.r.done);
+    const cont = [sys("Base rules.\n\nNew MCP guidance."), user("tarea"), asst(call(c.toolCallId, "bash")), result(c.toolCallId, "bash", "ok")];
+    const { stream } = await model.doStream(opts(cont, { session: "ses_p24", tools: TOOLS_EXTRA }));
+    const reader = stream.getReader();
+    await agent.next("mcp-notification", (e) => e.sessionId === t1.sid);
+    await reader.cancel(); // the agent has not called tools/list yet
+    await agent.listTools(t1.sid);
+    assert.equal(await agent.none("prompt"), null);
+    const r3 = run(model, opts([...cont, user("siguiente")], { session: "ses_p24", tools: TOOLS_EXTRA }));
+    const p3 = await agent.next("prompt", (e) => /siguiente/.test(e.text));
+    assert.equal(p3.sessionId, t1.sid);
+    assert.match(p3.text, /^<system-update>\n/);
+    assert.ok(p3.text.includes("New MCP guidance."));
+    await reply(agent, t1.sid, r3, "R");
+  } finally { done(); }
+});
+
 test("pointer: a trailing slash or a `..` on OpenCode's directory is the same directory: no note", async () => {
   const { agent, model, done } = setup({ cwd: null, claudeCode: POINTER });
   try {
@@ -302,5 +327,79 @@ test("pointer: a trailing slash or a `..` on OpenCode's directory is the same di
     assert.doesNotMatch(p3.text, /working directory for this session is now/);
     assert.equal(await agent.none("newSession"), null);
     await reply(agent, t1.sid, r3);
+  } finally { done(); }
+});
+
+test("pointer: instructions changed mid-turn reach the agent in the same turn, as a <system-update>", async () => {
+  const { agent, model, done } = setup({ claudeCode: POINTER });
+  try {
+    const hist = [sys("Base rules."), user("tarea")];
+    const t1 = await first(agent, model, hist, { session: "ses_p20" });
+    const tool = agent.callTool(t1.sid, "bash", { command: "make" });
+    const [c] = callsOf(await t1.r.done);
+    const cont = (system) => [sys(system), user("tarea"), asst(call(c.toolCallId, "bash")), result(c.toolCallId, "bash", "ok")];
+    const r2 = run(model, opts(cont("Base rules.\n\nNew MCP guidance."), { session: "ses_p20" }));
+    const p2 = await agent.next("prompt", (e) => e.sessionId === t1.sid);
+    assert.match(p2.text, /^<system-update>\n/);
+    assert.ok(p2.text.includes("New MCP guidance."));
+    assert.equal((await tool).content[0].text, "ok");
+    assert.equal(await agent.none("newSession"), null);
+    assert.equal(getLink("ses_p20").sysHash, hashText("Base rules.\n\nNew MCP guidance."));
+    agent.endTurn(t1.sid);
+    await reply(agent, t1.sid, r2, "R");
+    // the next user turn, same instructions: nothing is restated
+    const r3 = run(model, opts([...cont("Base rules.\n\nNew MCP guidance."), asst("R"), user("siguiente")], { session: "ses_p20" }));
+    const p3 = await agent.next("prompt", (e) => /siguiente/.test(e.text));
+    assert.doesNotMatch(p3.text, /<system-update>|<operator_instructions>/);
+    await reply(agent, t1.sid, r3, "R2");
+  } finally { done(); }
+});
+
+test("pointer: without prompt queueing the instructions change rides on the tool result", async () => {
+  const { agent, model, done } = setup({ agent: { promptQueueing: false }, claudeCode: POINTER });
+  try {
+    const hist = [sys("Base rules."), user("tarea")];
+    const t1 = await first(agent, model, hist, { session: "ses_p21" });
+    const tool = agent.callTool(t1.sid, "bash", { command: "make" });
+    const [c] = callsOf(await t1.r.done);
+    const r2 = run(model, opts([sys("Base rules.\n\nNew MCP guidance."), user("tarea"), asst(call(c.toolCallId, "bash")), result(c.toolCallId, "bash", "ok")], { session: "ses_p21" }));
+    const res = await tool;
+    const texts = res.content.map((x) => x.text).join("\n");
+    assert.match(texts, /^ok/);
+    assert.match(texts, /<user_message_during_turn>\n<system-update>\n/);
+    assert.ok(texts.includes("New MCP guidance."));
+    assert.equal(await agent.none("prompt"), null);
+    await reply(agent, t1.sid, r2, "R");
+  } finally { done(); }
+});
+
+test("preset: instructions changed mid-turn are not sent mid-turn; they apply from the next turn", async () => {
+  const { agent, model, done } = setup();
+  try {
+    const hist = [sys("Base rules."), user("tarea")];
+    const t1 = await first(agent, model, hist, { session: "ses_p22" });
+    const tool = agent.callTool(t1.sid, "bash", { command: "make" });
+    const [c] = callsOf(await t1.r.done);
+    const r2 = run(model, opts([sys("Base rules.\n\nNew MCP guidance."), user("tarea"), asst(call(c.toolCallId, "bash")), result(c.toolCallId, "bash", "ok")], { session: "ses_p22" }));
+    const res = await tool;
+    assert.equal(res.content[0].text, "ok");
+    assert.equal(await agent.none("prompt"), null);
+    await reply(agent, t1.sid, r2, "R");
+  } finally { done(); }
+});
+
+test("pointer: a directory change mid-turn is not sent mid-turn (the live session keeps its cwd)", async () => {
+  const { agent, model, done } = setup({ cwd: null, claudeCode: POINTER });
+  try {
+    const hist = [sys("You are the build agent."), user("tarea")];
+    const t1 = await first(agent, model, hist, { session: "ses_p23", extra: { ocDirectory: "/srv/a" } });
+    const tool = agent.callTool(t1.sid, "bash", { command: "make" });
+    const [c] = callsOf(await t1.r.done);
+    const r2 = run(model, opts([sys("You are the build agent."), user("tarea"), asst(call(c.toolCallId, "bash")), result(c.toolCallId, "bash", "ok")], { session: "ses_p23", extra: { ocDirectory: "/srv/b" } }));
+    await tool;
+    assert.equal(await agent.none("prompt"), null);
+    assert.equal(await agent.none("newSession"), null);
+    assert.equal(await agent.none("forkSession"), null);
+    await reply(agent, t1.sid, r2, "R");
   } finally { done(); }
 });
