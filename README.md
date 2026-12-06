@@ -209,6 +209,19 @@ billing:** Anthropic classifies the session by its system prompt. With OpenCode'
 the session counts as a **third-party app** and is billed as **extra usage**; Claude Code's
 official preset is billed to your **Pro/Max subscription**.
 
+> [!WARNING]
+> **Use at your own risk.** The defaults change what Anthropic's classifier sees:
+> - `pointer` puts a fixed prompt in the system prompt and moves OpenCode's instructions into the
+>   conversation;
+> - `stripEnvironment` removes OpenCode's `<env>` block;
+> - `src/acp/harness.ts` rewrites the sentences known to identify another harness.
+>
+> That keeps an OpenCode session billed to your subscription. Anthropic may consider it against its
+> terms of service, may change the classifier at any time, and may act on the account. By using
+> these defaults you accept that risk. To stay with Claude Code's own behaviour, set
+> `claudeCode.systemPromptMode: "preset"` and `stripEnvironment: false`; OpenCode's instructions are
+> then not followed.
+
 `claudeCode.systemPromptMode` sets that trade-off:
 
 | Value | Effect | Billing |

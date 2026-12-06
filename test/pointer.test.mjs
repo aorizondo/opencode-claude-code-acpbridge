@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { setup, opts, run, sys, user, asst } from "./helpers.mjs";
 
 const { BASE_PROMPT, POINTER_PROMPT } = await import("../dist/acp/base-prompt.js");
+const { hashText } = await import("../dist/provider/history.js");
+const { getLink } = await import("../dist/plugin/sessions.js");
 const FIXED = [BASE_PROMPT, POINTER_PROMPT].map((s) => s.trim()).join("\n\n");
 const TRIGGER = "Here is some useful information about the environment you are running in:";
 const POINTER = { systemPromptMode: "pointer" };
@@ -20,6 +22,15 @@ async function first(agent, model, prompt, o) {
   const ns = await agent.next("newSession");
   const p = await agent.next("prompt", (e) => e.sessionId === ns.sessionId);
   return { r, sid: ns.sessionId, ns, p };
+}
+
+/** Provider options the plugin builds from the registry on a fresh process. */
+function fromLink(ocSession) {
+  const l = getLink(ocSession);
+  return {
+    resumeId: l.acpSessionId, resumeLen: l.sentHistoryLen, resumeConvKey: l.convKey, resumeIdPrefixes: l.idPrefixes,
+    resumeCwd: l.cwd, resumeSentHash: l.sentHash, resumeCheckpoints: l.checkpoints, resumeSysHash: l.sysHash,
+  };
 }
 
 /** Plain text reply + end of turn. */
@@ -187,7 +198,7 @@ async function twoTurns(session) {
     + line({ type: "user", uuid: "u-1", message: { role: "user", content: [{ type: "text", text: "dos" }] } })
     + line({ type: "assistant", uuid: "a-2" }));
   await reply(s.agent, t1.sid, r2, "R2");
-  return s;
+  return { ...s, configDir };
 }
 
 test("pointer: after a live revert fork the next prompt restates the instructions", async () => {
@@ -215,6 +226,66 @@ test("pointer: another basePrompt is another session, not a silent swap", async 
     await agent.next("prompt", (e) => e.sessionId === ns2.sessionId);
     await reply(agent, ns2.sessionId, r2);
   } finally { done(); }
+});
+
+test("registry: a pointer turn records the hash of the instructions the transcript holds", async () => {
+  const { agent, model, done } = setup({ claudeCode: POINTER });
+  try {
+    const t1 = await first(agent, model, [sys("You are the build agent."), user("uno")], { session: "ses_p16" });
+    await reply(agent, t1.sid, t1.r);
+    assert.equal(getLink("ses_p16").sysHash, hashText("You are the build agent."));
+  } finally { done(); }
+});
+
+/** One turn on a pointer session, then the process goes away: the registry and the transcript stay. */
+async function firstThenRestart(session, system) {
+  const s1 = setup({ claudeCode: POINTER });
+  const t1 = await first(s1.agent, s1.model, [sys(system), user("uno")], { session });
+  await reply(s1.agent, t1.sid, t1.r);
+  s1.done();
+}
+
+test("resume: unchanged instructions are not sent again (the transcript already holds them)", async () => {
+  await firstThenRestart("ses_p17", "You are the build agent.");
+  const n = setup({ claudeCode: POINTER });
+  try {
+    const r2 = run(n.model, opts([sys("You are the build agent."), user("uno"), asst("ok"), user("dos")], { session: "ses_p17", extra: fromLink("ses_p17") }));
+    const rs = await n.agent.next("resumeSession");
+    const p2 = await n.agent.next("prompt", (e) => e.sessionId === rs.sessionId);
+    assert.doesNotMatch(p2.text, /<system-update>|<operator_instructions>/);
+    assert.match(p2.text, /dos/);
+    await reply(n.agent, rs.sessionId, r2);
+  } finally { n.done(); }
+});
+
+test("resume: changed instructions are restated in full", async () => {
+  await firstThenRestart("ses_p19", "You are the build agent.");
+  const n = setup({ claudeCode: POINTER });
+  try {
+    const r2 = run(n.model, opts([sys("You are the build agent. Be brief."), user("uno"), asst("ok"), user("dos")], { session: "ses_p19", extra: fromLink("ses_p19") }));
+    const rs = await n.agent.next("resumeSession");
+    const p2 = await n.agent.next("prompt", (e) => e.sessionId === rs.sessionId);
+    assert.match(p2.text, /^<system-update>\nThe operator's instructions for this session, restated/);
+    assert.ok(p2.text.includes("Be brief."));
+    await reply(n.agent, rs.sessionId, r2);
+  } finally { n.done(); }
+});
+
+test("registry fork: a revert after a restart restates the instructions, even when unchanged", async () => {
+  const s = await twoTurns("ses_p18");
+  const extra = fromLink("ses_p18");
+  s.done(); // the process is gone; the registry and the transcript remain
+  const n = setup({
+    agent: { agentInfo: { name: "claude-agent-acp", version: "0.112.0" } },
+    claudeCode: { configDir: s.configDir, historyMode: "v2", systemPromptMode: "pointer" },
+  });
+  try {
+    const r = run(n.model, opts([sys("You are the build agent."), user("uno"), asst("R1"), user("tres")], { session: "ses_p18", extra }));
+    const fk = await n.agent.next("forked");
+    const p = await n.agent.next("prompt", (e) => e.sessionId === fk.sessionId);
+    assert.match(p.text, /^<system-update>\nThe operator's instructions for this session, restated/);
+    await reply(n.agent, fk.sessionId, r, "R3");
+  } finally { n.done(); }
 });
 
 test("pointer: a trailing slash or a `..` on OpenCode's directory is the same directory: no note", async () => {

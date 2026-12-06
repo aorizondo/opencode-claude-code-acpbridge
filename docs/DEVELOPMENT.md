@@ -129,7 +129,9 @@ conversation**.
   prompt goes instead (`pointerBlocks`): `<operator_instructions>` on the first prompt, then
   `<system-update>` diffs; a resumed session gets it restated once, as a `<system-update>`. After
   the agent's own compaction (or a bridge `/compact`) and after a live revert fork, `forgetSystem`
-  makes the next prompt restate it, since the agent's context no longer holds the current copy.
+  makes the next prompt restate it, since the agent's context no longer holds the current copy. A plain
+  registry resume sends nothing when the instructions are unchanged: the link's `sysHash` says the
+  transcript holds them (a registry fork restates, since its checkpoint predates the stored hash).
 - **`effectiveCtrl(options)`**: merges `config.claudeCode` with `providerOptions.acp`
   (per-agent or per-call mode, effort, thinking, systemPromptMode and the native toggles).
 - **`applySessionConfig`**: applies the model (`unstable_setSessionModel`), the `mode`

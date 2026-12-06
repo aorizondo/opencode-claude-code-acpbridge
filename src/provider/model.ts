@@ -225,6 +225,10 @@ interface TurnState {
   /** `pointer` mode: the client's system text (sanitized, trimmed) as the agent last learnt it.
    *  Undefined until the first prompt of the session carries it (see pointerBlocks). */
   lastSystem?: string;
+  /** `hashText` of `lastSystem` whenever the agent's transcript was last given it (the
+   *  operator's block, a restatement or a `<system-update>`). Kept in the registry, so a resume
+   *  with unchanged instructions sends nothing. Cleared with `lastSystem` (see forgetSystem). */
+  sysHash?: string;
   /** Created by a resume or a registry fork rather than fresh: the agent knows the operator's
    *  instructions only from its transcript, so they are restated once (see pointerBlocks). */
   resumed?: boolean;
@@ -876,6 +880,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let replayFull = true;
     let defaultEffort: string | undefined;
     let carriedCps: Checkpoint[] = [];
+    // The registry's `sysHash` of a plain resume (not a fork: a fork is cut at a checkpoint, and
+    // the stored hash describes the latest state): the operator's instructions it holds.
+    let seedSysHash: string | undefined;
     // A registry entry for a DIFFERENT conversation (first message changed: compaction,
     // or a reused id) must not be resumed — the agent would carry the wrong context.
     const sameConv = !po.resumeConvKey || po.resumeConvKey === convKey;
@@ -908,6 +915,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           replayFull = false;
           cwd = resumeCwd;
           carriedCps = resumeCps;
+          seedSysHash = typeof po.resumeSysHash === "string" ? po.resumeSysHash : undefined;
           defaultEffort = effortOption(resumed);
           dbg(`resume ${resumeId} (oc=${ocSession ?? "?"}) — no history replay`);
         } catch (e) {
@@ -983,6 +991,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       isChild: isChildCall(options),
       defaultEffort,
       resumed: !replayFull,
+      sysHash: seedSysHash,
       // Resume path: carry the persisted snapshot over so the registry keeps a
       // value even if the resumed session never completes another turn.
       lastUsage: replayFull ? undefined : po.resumeLastUsage,
@@ -1031,12 +1040,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     await this.applySessionConfig(t, ctrl);
     // The state of the agent before the tail goes out: where a later revert can rewind to.
     if (!replayFull && ctrl.smartRevert !== false) this.recordCheckpoint(t, hist, resumeLen);
-    this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key));
     // Resume: the registry may lag behind (process died mid-turn), and the agent's own
     // last answer follows the recorded point — the resumed session already has it.
     const tail = replayFull ? hist : this.dropOwnLead(t, hist.slice(resumeLen));
     if (DEBUG && !replayFull) dbg(`resume — catch-up ${tail.length} msg(s)`);
     const ctxBlocks = this.contextBlocks(t, options.prompt, ctrl);
+    // After the context blocks: the stored `sysHash` says what the transcript now holds.
+    this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key));
     const promptBlocks = [
       ...ctxBlocks,
       ...(tail.length ? this.blocksFor(tail, t, replayFull ? "replay" : "tail") : [{ type: "text", text: "" }]),
@@ -1263,6 +1273,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     setLink(t.ocSession, t.sessionId, len, t.convKey, t.ownPrefixes, t.cwd, {
       sentHash: anchorsHash(anchorKeys),
       checkpoints: t.checkpoints.slice(-48),
+      sysHash: t.sysHash,
     });
   }
 
@@ -2035,7 +2046,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (own && typeof own === "object") return own as Record<string, any>;
     const SHAPE_KEYS = new Set([
       "ocSession", "ocAgent", "resumeId", "resumeLen", "resumeImported", "resumeConvKey", "resumeLastUsage", "resumeIdPrefixes",
-      "requestKind", "hasQuestion", "ocDirectory", "resumeCwd",
+      "requestKind", "hasQuestion", "ocDirectory", "resumeCwd", "resumeSysHash",
       "mode", "effort", "thinking", "systemPromptMode", "basePrompt", "forwardEnvContext",
       "tools", "allowedTools", "disallowedTools", "settingSources", "strictMcpConfig",
       "nativeTools", "resourceSearch", "nativeSubagents", "nativeSkills", "projectMemory", "skillShell",
@@ -2521,6 +2532,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  new occupancy is not read as one more drop. */
   private forgetSystem(t: TurnState, factual = true) {
     t.lastSystem = undefined;
+    t.sysHash = undefined;
     t.resumed = true;
     // A revert keeps the factual context as it was (it is still in the transcript before the cut):
     // resending it there would change the prompt of every smartRevert in the other modes.
@@ -2539,12 +2551,17 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.lastSystem = full;
     if (before === undefined) {
       if (!full) return [];
+      const sysHash = hashText(full);
+      // A resumed session whose transcript already holds these very instructions: nothing to send.
+      if (t.resumed && t.sysHash === sysHash) return [];
+      t.sysHash = sysHash;
       const text = t.resumed
         ? `<system-update>\nThe operator's instructions for this session, restated. From now on they read:\n${full}\n</system-update>`
         : `<operator_instructions>\n${full}\n</operator_instructions>`;
       return [{ type: "text", text }];
     }
     if (full === before) return [];
+    t.sysHash = hashText(full);
     dbg(`operator instructions changed — system-update (${full.length} chars)`);
     return [{ type: "text", text: systemUpdate(before, full) }];
   }

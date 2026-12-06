@@ -369,6 +369,7 @@ export const ACPPlugin = Plugin.define({
           if (link.idPrefixes?.length) event.options.resumeIdPrefixes = link.idPrefixes;
           if (link.cwd) event.options.resumeCwd = link.cwd;
           if (link.sentHash) event.options.resumeSentHash = link.sentHash;
+          if (link.sysHash) event.options.resumeSysHash = link.sysHash;
           if (link.checkpoints?.length) event.options.resumeCheckpoints = link.checkpoints;
         }
         const extra = agentOptions.get(String(event.agent));

@@ -53,6 +53,10 @@ export interface SessionLink {
    *  few: they survive a restart or an idle eviction, so a revert can still fork the
    *  Claude Code session instead of replaying the history into a new one. */
   checkpoints?: Array<{ at: number; uuid: string; sid: string; h?: string }>;
+  /** `pointer` mode: hash of the operator's instructions the session's transcript holds (the
+   *  latest copy sent). A resume with the same instructions sends nothing; absent or changed,
+   *  they are restated. Written with the link, so it describes the transcript as of that write. */
+  sysHash?: string;
   /** Earlier Claude Code sessions of this conversation (forks, replays), newest first: still
    *  resumable with `claude --resume`, e.g. to pick up the state from before a revert. */
   previous?: string[];
@@ -132,7 +136,7 @@ export function setLink(
   convKey?: string,
   idPrefixes?: string[],
   cwd?: string,
-  history?: { sentHash?: string; checkpoints?: SessionLink["checkpoints"] },
+  history?: { sentHash?: string; checkpoints?: SessionLink["checkpoints"]; sysHash?: string },
 ): void {
   try {
     mkdirSync(DIR, { recursive: true });
@@ -150,6 +154,7 @@ export function setLink(
       ...(cwd ? { cwd } : {}),
       ...(history?.sentHash ? { sentHash: history.sentHash } : {}),
       ...(history?.checkpoints?.length ? { checkpoints: history.checkpoints.slice(-MAX_CHECKPOINTS) } : {}),
+      ...(history?.sysHash ? { sysHash: history.sysHash } : {}),
     };
     const previous = prev && prev.acpSessionId !== acpSessionId
       ? [prev.acpSessionId, ...(prev.previous ?? [])]

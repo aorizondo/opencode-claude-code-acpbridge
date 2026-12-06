@@ -21,3 +21,12 @@ test("registry: links round-trip with id prefixes; stale entries are pruned on w
   writeFileSync(FILE, JSON.stringify({ ...onDisk, ses_ext: { acpSessionId: "y", sentHistoryLen: 2, ts: Date.now() } }));
   assert.equal(getLink("ses_ext").acpSessionId, "y");
 });
+
+test("registry: sysHash is stored with the history proof, and a write without it clears it", () => {
+  setLink("ses_sys", "acp-s", 2, "conv", undefined, undefined, { sentHash: "2:abc", sysHash: "h-1" });
+  assert.equal(getLink("ses_sys").sysHash, "h-1");
+  assert.equal(getLink("ses_sys").sentHash, "2:abc");
+  // a write that carries no instructions state (e.g. after a compaction) must not keep the old hash
+  setLink("ses_sys", "acp-s", 3, "conv", undefined, undefined, { sentHash: "3:abc" });
+  assert.equal(getLink("ses_sys").sysHash, undefined);
+});
