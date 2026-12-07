@@ -8,6 +8,17 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.16.2] — 2026-12-07
+
+### Changed
+
+- **Thinking defaults to `{type:"adaptive", display:"summarized"}`.** Adaptive is the only mode
+  on Opus 4.7+ and the 5.x models (there `"enabled"` + `budgetTokens` is rejected), and those models
+  default `display` to `"omitted"`, so `"summarized"` is still needed for the reasoning block to
+  show in OpenCode. A user-set `claudeCode.thinking` is passed through as before. Because
+  `thinking` is part of the session creation profile, sessions created with the old default are
+  recreated once.
+
 ## [0.16.1] — 2026-12-06
 
 ### Changed
