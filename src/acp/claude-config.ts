@@ -75,12 +75,13 @@ export interface ClaudeCodeControl {
   /** Cognitive effort level. Default `"high"` (Opus 4.6+). */
   effort?: ClaudeEffort;
   /**
-   * Thinking/reasoning config. Default `{type:"enabled", display:"summarized"}`
-   * so the reasoning block ALWAYS shows in OpenCode (the agent only emits
-   * `agent_thought_chunk`s — which the provider maps to `reasoning-*` parts — when
-   * `display` is `"summarized"`; the SDK default `"omitted"` thinks silently, and
-   * `"adaptive"` lets the model skip thinking on easy turns). Set `{type:"disabled"}`
-   * or `display:"omitted"` to hide it, or `"adaptive"` to only think when needed.
+   * Thinking/reasoning config. Default `{type:"adaptive", display:"summarized"}`
+   * so thinking works on every current model AND the reasoning block shows in
+   * OpenCode: Opus 4.7+ and the 5.x models accept only `"adaptive"` (`"enabled"` +
+   * `budgetTokens` returns 400), and only emit `agent_thought_chunk`s — which the
+   * provider maps to `reasoning-*` parts — when `display` is `"summarized"` (their
+   * default is `"omitted"`, which thinks silently). Set `{type:"disabled"}` or
+   * `display:"omitted"` to hide it; `{type:"enabled"}` forces thinking where supported.
    */
   thinking?: ClaudeThinking;
   /** @deprecated Use `thinking`. Max thinking tokens. */
@@ -320,9 +321,10 @@ export function buildClaudeCodeOptions(ctrl: ClaudeCodeControl): Record<string, 
   set("model", ctrl.model);
   set("fallbackModel", ctrl.fallbackModel);
   set("effort", ctrl.effort);
-  // Default to summarized enabled thinking so the reasoning block always shows in
-  // OpenCode (adaptive lets the model skip thinking on easy turns; enabled forces it).
-  set("thinking", ctrl.thinking ?? { type: "enabled", display: "summarized" });
+  // Default to summarized adaptive thinking: adaptive is the only mode on Opus 4.7+ and
+  // the 5.x models (`enabled` + budgetTokens is rejected there), and they omit the
+  // reasoning block unless `display` is "summarized".
+  set("thinking", ctrl.thinking ?? { type: "adaptive", display: "summarized" });
   set("maxThinkingTokens", ctrl.maxThinkingTokens);
   set("maxTurns", ctrl.maxTurns);
   set("maxBudgetUsd", ctrl.maxBudgetUsd);

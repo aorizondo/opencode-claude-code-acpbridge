@@ -909,6 +909,26 @@ test("#27: Claude Code never compacts while idle (a turn no prompt would read)",
   } finally { done(); }
 });
 
+test("KEEP: default thinking is adaptive + summarized so the reasoning block shows", async () => {
+  const { agent, model, done } = setup();
+  try {
+    const t1 = await first(agent, model, [SYS, user("uno")], { session: "ses_th1" });
+    const ns = agent.log.find((e) => e.type === "newSession" && e.sessionId === t1.sid);
+    assert.deepEqual(ns.meta.claudeCode.options.thinking, { type: "adaptive", display: "summarized" });
+    await reply(agent, t1.sid, t1.r, "R1");
+  } finally { done(); }
+});
+
+test("KEEP: a user-set thinking config is passed through unchanged", async () => {
+  const { agent, model, done } = setup({ claudeCode: { thinking: { type: "disabled" } } });
+  try {
+    const t1 = await first(agent, model, [SYS, user("uno")], { session: "ses_th2" });
+    const ns = agent.log.find((e) => e.type === "newSession" && e.sessionId === t1.sid);
+    assert.deepEqual(ns.meta.claudeCode.options.thinking, { type: "disabled" });
+    await reply(agent, t1.sid, t1.r, "R1");
+  } finally { done(); }
+});
+
 test("#28: an agent without session/set_model (0.99) gets the model as a config option", async () => {
   const { ACPModelView } = await import("./helpers.mjs");
   const { agent, model: core, done } = setup({ agent: { noSetModel: true } });

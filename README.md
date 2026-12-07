@@ -191,7 +191,7 @@ provider:
 
 ```jsonc
 "options": { "command": "claude-agent-acp",
-  "claudeCode": { "model": "sonnet", "effort": "xhigh", "thinking": { "type": "enabled", "budgetTokens": 16000 } } }
+  "claudeCode": { "model": "sonnet", "effort": "xhigh", "thinking": { "type": "adaptive", "display": "summarized" } } }
 ```
 
 > [!NOTE]
@@ -322,7 +322,7 @@ the provider.
 | `model` | `string` | the OpenCode model id | Claude model: alias (`sonnet`, `haiku`, `opus`, `default`), variant (`sonnet[1m]`) or full id. |
 | `fallbackModel` | `string` | — | Model to use if the primary one fails. |
 | `effort` | `"low"\|"medium"\|"high"\|"xhigh"\|"max"` | agent's default | Reasoning effort. The `#effort` model variants set it too. |
-| `thinking` | `{type:"adaptive"\|"enabled"\|"disabled", display?:"summarized"\|"omitted", budgetTokens?}` | `{type:"enabled", display:"summarized"}` | Thinking config. The default shows Claude's **reasoning block** in OpenCode. `display:"omitted"` or `type:"disabled"` hides it; `"adaptive"` thinks only when needed. |
+| `thinking` | `{type:"adaptive"\|"enabled"\|"disabled", display?:"summarized"\|"omitted", budgetTokens?}` | `{type:"adaptive", display:"summarized"}` | Thinking config. Adaptive is the only mode on Opus 4.7+ and the 5.x models (`type:"enabled"` with `budgetTokens` is rejected there), and the default `display:"summarized"` shows Claude's **reasoning block** in OpenCode (those models default to `"omitted"`). `display:"omitted"` or `type:"disabled"` hides it. |
 | `maxThinkingTokens` | `number` | — | Deprecated, use `thinking`. |
 
 **Limits, mode and system prompt**
