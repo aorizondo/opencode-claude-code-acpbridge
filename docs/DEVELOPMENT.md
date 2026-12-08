@@ -229,7 +229,7 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
   - `session.created|agent.selected|model.selected` → pairing watcher. The TUI commits a
     turn's agent and model as two calls (`switchAgent`, then `switchModel`), so each session
     is checked 150 ms after its last event; a pair still broken then is fixed with
-    `session.switchModel` (`pairTarget`). Fallback for a non-`claude-*` agent: its own
+    `session.switchModel` (`pairTarget`). Fallback for a non-Claude Code agent: its own
     model, the session's last non-`acp` model, `model.default()`.
 - **`tool.hook("execute.before")` on `subagent`:** OpenCode resolves a child's model as
   `input.model ?? agent.model ?? parent.model`. When that would land on `acp`, the hook sets
@@ -414,13 +414,13 @@ broken several times (0.8.0, 9299af9).
 absolute directory path):
 
 ```bash
-cd <project> && ACP_DEBUG=1 opencode run --standalone --agent claude-default -m acp/default "reply only: ok"
+cd <project> && ACP_DEBUG=1 opencode run --standalone --agent claude -m acp/default "reply only: ok"
 ```
 
 Check the log, in this order:
 1. `loading plugin`;
 2. `[acp-plugin] auto-registered provider 'acp' … models: …`;
-3. `agents registered: claude-default, claude-auto, claude-acceptedits, claude-plan, …`;
+3. `agents registered: claude, claude-plan (exclusive mode only)`;
 4. `[acp-orchestrator] connected to agent`.
 
 Notes:

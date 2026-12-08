@@ -137,12 +137,12 @@ export function buildTranscript(updates: ReplayUpdate[], meta: { sessionId: stri
 export const importDescription = (sessionId: string) => `Imported Claude Code session ${sessionId}`;
 
 /** What the user sees after a successful import (a bridge notice: provider-dropped). */
-export function renderImported(info: { sessionId: string; cwd: string; ocSession: string; messages: number }): string {
+export function renderImported(info: { sessionId: string; cwd: string; ocSession: string; messages: number; agent?: string }): string {
   return [
     BRIDGE_NOTICE,
     `**Imported Claude Code session** \`${info.sessionId}\` → OpenCode session \`${info.ocSession}\` (${info.messages} messages).`,
     "",
-    `Open it in OpenCode (directory \`${info.cwd}\`) and continue with a \`claude-*\` agent: the Claude Code session is resumed, not replayed. Any other model sees the imported transcript.`,
+    `Open it in OpenCode (directory \`${info.cwd}\`) and continue ${info.agent ? `with the \`${info.agent}\` agent` : "on this provider"}: the Claude Code session is resumed, not replayed. Any other model sees the imported transcript.`,
     `Back in Claude Code: \`${resumeCommand({ acpSessionId: info.sessionId, cwd: info.cwd })}\``,
   ].join("\n");
 }

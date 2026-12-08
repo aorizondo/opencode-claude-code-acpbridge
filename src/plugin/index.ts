@@ -4,14 +4,16 @@ import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { discoverAgent, type DiscoveredAgent } from "./discover.js";
 import { loadAnthropicCatalog, buildModelsInfo } from "./catalog.js";
-import { readCacheKeyed, writeCache } from "./cache.js";
+import { readCacheKeyed, readCacheEntry, writeCache, writeCacheEntry } from "./cache.js";
 import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
 import { BRIDGE_NOTICE } from "../provider/history.js";
 import { selectImport, renderImportList, buildTranscript, renderImported, importDescription } from "./session-import.js";
 import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
 import { publishAgentRules } from "./bridge-rules.js";
-import { FALLBACK_MODES, modeAgentDefs, pairTarget, subagentDecision, isProviderModel, refString, type ModelRef, type PairingState } from "./pairing.js";
+import { claudeAgentDefs, exclusiveMode, pairTarget, subagentDecision, isProviderModel, refString, type ModelRef, type PairingState } from "./pairing.js";
+import { agentFiles, listingState, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
+import { buildClaudeCodeOptions, claudeConfigDirOf, listingSources } from "../acp/claude-config.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
 
 import { logger } from "../log.js";
@@ -86,7 +88,7 @@ function ownVersion(here: string): string | undefined {
 
 /** Strip plugin-only keys; the rest are the provider/agent options passed to the factory. */
 function providerOptions(opts: Record<string, any>): Record<string, any> {
-  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, stripEnvironment: _se, ...rest } = opts;
+  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, stripEnvironment: _se, claudeAgents: _ca, ...rest } = opts;
   return rest;
 }
 
@@ -114,17 +116,42 @@ const NATIVE_BASE: Record<string, any> = {
   nativeSkills: true,      // ~/.claude/skills, hooks disabled (verified: keeps subscription)
 };
 
-/** Agent profiles: one per Claude Code session mode the agent reports (`claude-default`,
- *  `claude-plan`, …; the mode is the only difference) + Claude native options. V2's
+/** Agent profiles of exclusive mode (`claude`, `claude-plan`) + Claude native options. V2's
  *  `Agent.Info` has no `options` field, so these travel to the provider per call through
  *  the `context` hook (merged with `options.agents.<name>.options`). */
-export function agentDefs(opts: Record<string, any>, modes: ReadonlyArray<{ id: string; name?: string }> = FALLBACK_MODES): Record<string, any> {
+export function agentDefs(opts: Record<string, any>): Record<string, any> {
   if (opts.agents && opts.agents !== true && isPlainObject(opts.agents)) return opts.agents;
   if (opts.agents && opts.agents !== true && !isPlainObject(opts.agents)) {
     dbg("invalid agents config — using defaults");
   }
-  return modeAgentDefs(modes, opts.agentModel ?? "default", NATIVE_BASE);
+  return claudeAgentDefs(opts.agentModel ?? "default", NATIVE_BASE);
 }
+
+/** Rules every agent of this bridge gets: `question` where the agent has that tool, and no
+ *  context-pruning `compress`. */
+function bridgeRules(item: any): void {
+  const questionRule = { action: "question", resource: "*", effect: "allow" } as const;
+  // Solo tiene sentido permitir `question` si la tool existe en el agente.
+  if (hasQuestionTool(item) && !item.permissions.some((r: any) => r.action === "question" && r.resource === "*")) {
+    item.permissions.push(questionRule);
+  }
+  // Context-pruning plugins (opencode-dcp) rewrite OpenCode's copy of the
+  // history: `compress` swaps ranges for summaries and the plugin tags every
+  // message. The Claude Code session keeps its own context, so that saves
+  // nothing — it only makes the history diverge and forces a cold replay.
+  // Denying the action removes the tool and, in DCP, the tagging with it.
+  if (!item.permissions.some((r: any) => r.action === "compress")) {
+    item.permissions.push({ action: "compress", resource: "*", effect: "deny" });
+  }
+}
+
+/** Agent ids of the exclusive mode of earlier versions (one per session mode). */
+const RETIRED_AGENT = /^claude-(default|acceptedits|auto|dontask|bypasspermissions)$/;
+
+/** Custom agents this plugin created (by id), so a reload updates them instead of finding them "taken". */
+const ownAgents = new Set<string>();
+/** The explicit `agents` record's `options.mode` note is logged once per process. */
+let modeIgnoredNoted = false;
 
 /** `Model.Ref` for an agent: `"default"` → `<provider>/default`, a full ref passes through. */
 function modelRef(value: any, providerID: string, variant?: string) {
@@ -193,7 +220,15 @@ export const ACPPlugin = Plugin.define({
     // Model ↔ agent pairing (see pairing.ts). Off with `pairModels: false`, and inert
     // until our agents are registered (a manually declared provider has none).
     const pairing: PairingState = { providerID: providerId, agentModels: new Map(), acpAgents: new Set() };
-    const pairingOn = () => opts.pairModels !== false && pairing.acpAgents.size > 0;
+    // Exclusive (`systemPromptMode: "preset"`) only: outside it OpenCode's prompt reaches Claude and
+    // any agent may use the provider, so pairing stays inert.
+    const exclusive = exclusiveMode(opts.claudeCode ?? {});
+    const pairingOn = () => exclusive && opts.pairModels !== false && pairing.acpAgents.size > 0;
+    if (!exclusive && !modeIgnoredNoted && isPlainObject(opts.agents)
+      && Object.values(opts.agents).some((a: any) => isPlainObject(a?.options) && "mode" in a.options)) {
+      modeIgnoredNoted = true;
+      log.note("agents: options.mode is ignored outside preset mode: every request runs in the default session mode");
+    }
 
     if (!opts.command && !process.env.ACP_COMMAND) {
       dbg("no `command` in plugin options — skipping auto-register (declare the provider manually)");
@@ -204,12 +239,29 @@ export const ACPPlugin = Plugin.define({
         // so the ephemeral discovery agent can find it under a minimal config.
         const claudeExecutable = opts.claudeExecutable ?? process.env.CLAUDE_CODE_EXECUTABLE ?? detectClaudeExecutable();
         const discOpts = { ...providerOptions(opts), command, claudeExecutable };
-        const key = hash(JSON.stringify({ c: command, a: opts.args, cd: opts.claudeCode?.configDir, ce: claudeExecutable }));
-        let discovered = readCacheKeyed<DiscoveredAgent>("discovery.json", DISCOVERY_TTL, key);
+        // Models, modes and caps do not depend on the project: one cache slot for them. The custom agents
+        // do (the project's `.claude/agents`): their listing is cached per project, and re-run when the
+        // inputs' mtimes change (see listingState).
+        const claudeCtrl = opts.claudeCode ?? {};
+        const listCustomAgents = opts.claudeAgents !== false;
+        const cwd = opts.cwd ?? process.cwd();
+        const configDir = claudeConfigDirOf(claudeCtrl, opts.env);
+        const sources = listingSources(claudeCtrl);
+        const modelKey = hash(JSON.stringify({ c: command, a: opts.args, cd: configDir, ce: claudeExecutable, v: 3 }));
+        const listing = listCustomAgents ? listingState(configDir, cwd, sources) : undefined;
+        const listingKey = listing ? hash(JSON.stringify({ c: command, a: opts.args, ce: claudeExecutable, s: listing.stamp, v: 3 })) : undefined;
+        let discovered = readCacheKeyed<DiscoveredAgent>("discovery.json", DISCOVERY_TTL, modelKey);
+        let listed: ListedAgent[] | null = listingKey ? readCacheEntry<ListedAgent[]>("custom-agents.json", DISCOVERY_TTL, listingKey) : [];
         if (discovered) dbg("discovery from cache");
-        else {
-          discovered = await discoverAgent(discOpts as any);
-          writeCache("discovery.json", discovered, key);
+        if (!discovered || listed === null) {
+          const fresh = await discoverAgent({ ...discOpts, listCustomAgents } as any);
+          if (!discovered) {
+            const { customAgents: _listed, ...models } = fresh;
+            discovered = models;
+            writeCache("discovery.json", discovered, modelKey);
+          }
+          listed = fresh.customAgents ?? [];
+          if (listingKey) writeCacheEntry("custom-agents.json", listingKey, listed);
         }
         for (const warning of compatibilityWarnings({ opencode: ctx.app?.version, agent: discovered?.agentVersion }))
           log.note(`compat: ${warning}`);
@@ -253,8 +305,15 @@ export const ACPPlugin = Plugin.define({
         await registering;
         dbg(`auto-registered provider '${providerId}' (aisdk:${npmSpec}) — models: ${models.map((m) => m.id).join(", ")}`);
 
-        if (opts.agents !== false) {
-          const defs = agentDefs(opts, discovered?.modes ?? []);
+        // The user's Claude Code agents (`claudeAgents`, default on): the ones the agent lists, read
+        // from the same config dir the agent uses. Registered as subagents in every prompt mode.
+        const custom: { agents: ClaudeAgentDef[]; missing: string[] } = listCustomAgents && listed.length
+          ? resolveClaudeAgents(listed, { files: agentFiles({ configDir, cwd, sources }), plugins: listing?.plugins ?? [] })
+          : { agents: [], missing: [] };
+        for (const name of custom.missing) log.note(`claude agent "${name}" not imported: no .md file found (user/project agents, or the agents/ of an installed plugin)`);
+        // Exclusive: `claude` and `claude-plan`. Otherwise no mode agents; only an explicit `agents` record.
+        const defs: Record<string, any> = opts.agents === false ? {} : exclusive || isPlainObject(opts.agents) ? agentDefs(opts) : {};
+        if (opts.agents !== false || custom.agents.length) {
           await ctx.agent.transform((editor) => {
             for (const [name, raw] of Object.entries(defs)) {
               const def = raw as any;
@@ -271,31 +330,39 @@ export const ACPPlugin = Plugin.define({
                 def.variant,
               );
               const description = (isPlainObject(user) && user.description) || def.description;
-              const questionRule = { action: "question", resource: "*", effect: "allow" } as const;
               editor.update(name, (item) => {
                 if (def.name) item.name = Agent.Name.make(def.name);
                 if (description && !item.description) item.description = description;
                 if (!item.model) item.model = model;
-                // Solo tiene sentido permitir `question` si la tool existe en el agente.
-                if (
-                  hasQuestionTool(item) &&
-                  !item.permissions.some((r) => r.action === "question" && r.resource === "*")
-                ) {
-                  item.permissions.push(questionRule);
-                }
-                // Context-pruning plugins (opencode-dcp) rewrite OpenCode's copy of the
-                // history: `compress` swaps ranges for summaries and the plugin tags every
-                // message. The Claude Code session keeps its own context, so that saves
-                // nothing — it only makes the history diverge and forces a cold replay.
-                // Denying the action removes the tool and, in DCP, the tagging with it.
-                if (!item.permissions.some((r) => r.action === "compress")) {
-                  item.permissions.push({ action: "compress", resource: "*", effect: "deny" });
-                }
+                bridgeRules(item);
                 // Publish the rules the permission bridge evaluates against (the
                 // user's `permissions` included). `action:"*"` defaults are ignored
                 // at evaluation time — see bridge-rules.ts.
                 publishAgentRules(name, item.permissions);
               });
+            }
+            // The user's Claude Code agents: subagents with their own prompt and no model, so they
+            // inherit like any OpenCode subagent (in exclusive mode the subagent hook keeps them off the provider).
+            // An id this plugin created before (a reload) is updated; one someone else owns is never overridden.
+            for (const def of custom.agents) {
+              if (editor.get(def.name) && !ownAgents.has(def.name)) {
+                log.note(`claude agent "${def.claudeName}" not imported: an agent with the id "${def.name}" already exists`);
+                continue;
+              }
+              editor.update(def.name, (item) => {
+                item.name = Agent.Name.make(def.name);
+                item.mode = "subagent";
+                item.description = def.description;
+                item.system = def.prompt;
+                bridgeRules(item);
+              });
+              ownAgents.add(def.name);
+            }
+            // Agents this plugin created earlier that the user no longer has: removed.
+            for (const id of [...ownAgents]) {
+              if (custom.agents.some((def) => def.name === id)) continue;
+              editor.remove(id);
+              ownAgents.delete(id);
             }
             // Any agent can run on this provider (a subagent inherits its parent's
             // model), so the bridge needs every agent's rules — not just ours.
@@ -305,13 +372,21 @@ export const ACPPlugin = Plugin.define({
               agentModels.set(String(item.id), item.model ? { ...item.model, providerID: String(item.model.providerID), id: String(item.model.id) } as ModelRef : undefined);
             }
             pairing.agentModels = agentModels;
-            // Ours, plus any agent the user configured with one of the provider's models.
-            pairing.acpAgents = new Set([
-              ...Object.keys(defs),
-              ...[...agentModels].filter(([, m]) => isProviderModel(m, providerId)).map(([id]) => id),
-            ]);
+            // Exclusive: ours, plus any agent the user configured with one of the provider's models.
+            // Otherwise (and with `agents: false`) pairing is inert.
+            pairing.acpAgents = exclusive && opts.agents !== false
+              ? new Set([
+                ...Object.keys(defs),
+                ...[...agentModels].filter(([, m]) => isProviderModel(m, providerId)).map(([id]) => id),
+              ])
+              : new Set();
+            // Agents of an older version the user still references on the provider: say so once.
+            const retired = [...agentModels]
+              .filter(([id]) => RETIRED_AGENT.test(id) && !(id in defs))
+              .map(([id]) => id);
+            if (retired.length) log.note(`agents ${retired.join(", ")} are no longer created by this plugin version: in preset mode use \`claude\` (or \`claude-plan\`); otherwise configure a Claude Code agent of your own`);
           });
-          dbg(`agents registered: ${Object.keys(defs).join(", ")}`);
+          dbg(`agents registered: ${Object.keys(defs).join(", ") || "none"}; claude agents: ${custom.agents.map((a) => a.name).join(", ") || "none"}`);
         }
       } catch (e) {
         // Never break OpenCode boot: log and continue (the user can still declare
@@ -372,8 +447,11 @@ export const ACPPlugin = Plugin.define({
           if (link.sysHash) event.options.resumeSysHash = link.sysHash;
           if (link.checkpoints?.length) event.options.resumeCheckpoints = link.checkpoints;
         }
+        // Outside exclusive mode every request runs in the configured session mode (`default` unless set):
+        // an agent never changes it, and no agent option may set `mode`.
+        if (!exclusive) event.options.mode = opts.claudeCode?.mode ?? "default";
         const extra = agentOptions.get(String(event.agent));
-        if (extra) for (const [k, v] of Object.entries(extra)) event.options[k] = v;
+        if (extra) for (const [k, v] of Object.entries(extra)) if (exclusive || k !== "mode") event.options[k] = v;
       };
     // OpenCode's environment block (working directory, platform, git…) in the system prompt, and
     // the change messages that repeat it: replaced for EVERY provider (no `providerID` filter), so
@@ -381,7 +459,16 @@ export const ACPPlugin = Plugin.define({
     // block. The working directory it announces is remembered for the session: `inject` starts the
     // Claude Code session there. Registered before `inject`, so it runs first on each request.
     const envCwd = new Map<string, string>();
+    // Whether a session's latest request runs on this provider (the memory check needs it outside exclusive mode).
+    const onProvider = new Map<string, boolean>();
+    // Only the primary `context` hook records whether a session runs on this provider: compaction and
+    // generate requests (which can run on another model) must not flip it.
     const environment = (event: any) => {
+      if (onProvider.size > 500) onProvider.delete(onProvider.keys().next().value!);
+      onProvider.set(String(event.sessionID), event.model?.providerID === providerId);
+      envRewrite(event);
+    };
+    const envRewrite = (event: any) => {
       try {
         const { cwd, found } = rewriteEnvironment(event, opts.stripEnvironment !== false);
         if (!found) return;
@@ -399,8 +486,8 @@ export const ACPPlugin = Plugin.define({
       }
     };
     const envContext = await ctx.session.hook("context", environment);
-    const envCompaction = await ctx.session.hook("compaction", environment);
-    const envGenerate = await ctx.session.hook("generate", environment);
+    const envCompaction = await ctx.session.hook("compaction", envRewrite);
+    const envGenerate = await ctx.session.hook("generate", envRewrite);
     const context = await ctx.session.hook("context", inject("primary"), { providerID: providerId });
     const compaction = await ctx.session.hook("compaction", inject("compaction"), { providerID: providerId });
     const generate = await ctx.session.hook("generate", inject("generate"), { providerID: providerId });
@@ -419,13 +506,15 @@ export const ACPPlugin = Plugin.define({
     );
 
     // Claude Code's auto memory (`<configDir>/projects/<slug>/memory/`), reached through
-    // OpenCode's tools: allowed without asking for the claude-* agents (see memory-access.ts).
-    const memoryRoot = claudeConfigRoot(opts.claudeCode ?? {});
+    // OpenCode's tools: allowed without asking for the Claude Code agents (see memory-access.ts).
+    const memoryRoot = claudeConfigRoot(opts.claudeCode ?? {}, opts.env);
     const memory = opts.memoryAccess === false
       ? undefined
       : await ctx.permission.hook("evaluate", (event) => {
           try {
-            if (applyMemoryAccess(event as MemoryEvaluation, memoryRoot, (agent) => pairing.acpAgents.has(agent)))
+            // Exclusive: the Claude Code agents. Otherwise: requests that run on this provider.
+            const claudeRequest = (e: MemoryEvaluation) => exclusive ? pairing.acpAgents.has(String(e.agent)) : onProvider.get(String(e.sessionID)) === true;
+            if (applyMemoryAccess(event as MemoryEvaluation, memoryRoot, claudeRequest))
               dbg(`memory access allowed for ${event.agent}: ${event.resources.join(", ")}`);
           } catch (e) {
             dbg(`memory access check failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -540,9 +629,9 @@ export const ACPPlugin = Plugin.define({
       const decision = subagentDecision(pairing, input, parentModel, await defaultModel());
       if (!decision) return;
       if (decision.kind === "reject")
-        throw new Error(`The model ${decision.model} is reserved for the Claude Code agents (claude-*); subagent "${input.agent}" cannot use it. Omit \`model\` or pass a model of another provider.`);
+        throw new Error(`The model ${decision.model} is reserved for the Claude Code agents (claude, claude-plan); subagent "${input.agent}" cannot use it. Omit \`model\` or pass a model of another provider.`);
       if (decision.kind === "missing")
-        throw new Error(`Subagent "${input.agent}" would inherit a Claude Code (${providerId}) model, which is reserved for the claude-* agents. Give that agent a model in OpenCode's config, set a default \`model\`, or pass \`model\` explicitly.`);
+        throw new Error(`Subagent "${input.agent}" would inherit a Claude Code (${providerId}) model, which is reserved for the Claude Code agents (claude, claude-plan). Give that agent a model in OpenCode's config, set a default \`model\`, or pass \`model\` explicitly.`);
       dbg(`pairing: subagent ${input.agent} from ${event.sessionID} → ${decision.model}`);
       event.input = { ...input, model: decision.model };
     });
@@ -619,22 +708,25 @@ export const ACPPlugin = Plugin.define({
             }
             const row = pick.row;
             const updates = await replayAgentSession(agentOpts, row.sessionId, row.cwd);
-            const agent = [...pairing.acpAgents].find((a) => a.startsWith("claude-"));
+            const agent = exclusive ? ["claude", "claude-plan"].find((a) => pairing.acpAgents.has(a)) : undefined;
             const created: any = await (ctx.session as any).create({
               title: row.title || `Claude Code ${row.sessionId.slice(0, 8)}`,
               ...(agent ? { agent } : {}),
               location: { directory: row.cwd },
             });
             const ocSession = String(created?.id);
+            // Outside preset no agent is set: the session goes on the provider's model, so the first turn
+            // resumes the Claude Code session (`resume`) like the exclusive agents do.
+            if (!exclusive) await ctx.session.switchModel({ sessionID: ocSession as any, model: Model.Ref.parse(`${providerId}/${opts.agentModel ?? "default"}`) });
             // The agent session already holds everything: the first turn resumes it (`imported`), and the
             // transcript is a bridge notice, so it is for other models only and never reaches Claude.
-            // `resume` makes the new (claude-*) session's own turn take it from the inbox, answered by
+            // `resume` makes the new Claude Code session's own turn take it from the inbox, answered by
             // the bridge itself, so it is in the history before the user's first prompt.
             setImportedLink(ocSession, row.sessionId, row.cwd);
             await (ctx.session as any).synthetic({
-              sessionID: ocSession, text: buildTranscript(updates, row), description: importDescription(row.sessionId), delivery: "queue", resume: !!agent,
+              sessionID: ocSession, text: buildTranscript(updates, row), description: importDescription(row.sessionId), delivery: "queue", resume: true,
             });
-            await say(renderImported({ sessionId: row.sessionId, cwd: row.cwd, ocSession, messages: updates.length }));
+            await say(renderImported({ sessionId: row.sessionId, cwd: row.cwd, ocSession, messages: updates.length, agent }));
           } catch (e) {
             dbg(`session-import-acp failed: ${e instanceof Error ? e.stack || e.message : String(e)}`);
             await say(`${BRIDGE_NOTICE}\nSession import failed: ${e instanceof Error ? e.message : String(e)}`);

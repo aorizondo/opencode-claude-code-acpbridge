@@ -39,3 +39,38 @@ export function writeCache(name: string, data: unknown, key?: string): void {
     /* ignore */
   }
 }
+
+interface CacheEntry<T> {
+  ts: number;
+  data: T;
+}
+
+/** A file holding one entry per key (the newest `max` kept), so several keys — say, several projects — coexist. */
+export function readCacheEntry<T>(name: string, ttlMs: number, key: string): T | null {
+  try {
+    const file = join(DIR, name);
+    if (!existsSync(file)) return null;
+    const entries = (JSON.parse(readFileSync(file, "utf8")) as { entries?: Record<string, CacheEntry<T>> }).entries ?? {};
+    const hit = Object.prototype.hasOwnProperty.call(entries, key) ? entries[key] : undefined;
+    if (!hit || typeof hit.ts !== "number" || Date.now() - hit.ts > ttlMs) return null;
+    return hit.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeCacheEntry<T>(name: string, key: string, data: T, max = 50): void {
+  try {
+    const file = join(DIR, name);
+    const entries = existsSync(file)
+      ? ((JSON.parse(readFileSync(file, "utf8")) as { entries?: Record<string, CacheEntry<T>> }).entries ?? {})
+      : {};
+    delete entries[key];
+    entries[key] = { ts: Date.now(), data };
+    const kept = Object.entries(entries).sort((a, b) => b[1].ts - a[1].ts).slice(0, max);
+    mkdirSync(DIR, { recursive: true });
+    writeFileSync(file, JSON.stringify({ entries: Object.fromEntries(kept) }));
+  } catch {
+    /* ignore */
+  }
+}

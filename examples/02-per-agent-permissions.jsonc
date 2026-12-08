@@ -15,7 +15,7 @@
     { "package": "opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }
   ],
   "agents": {
-    "claude-default": {
+    "claude": {
       // A strict read-only agent: no edits and no shell; reading, searching and web are fine.
       "permissions": [
         { "action": "edit",     "resource": "*", "effect": "deny" },

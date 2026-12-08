@@ -1,10 +1,12 @@
-// Model ↔ agent pairing: the provider's models belong to the Claude Code agents
-// (one per session mode) and only to them, in both directions. OpenCode V2 has no
-// per-agent model list — its model picker offers every model to every agent — so
-// the pairing is enforced after the fact: the plugin re-points a session's model
-// when its agent/model selection breaks the pair, the provider refuses a request
-// from any other agent, and OpenCode subagents get a non-acp model instead of
-// inheriting their parent's.
+// Model ↔ agent pairing: in exclusive mode (`systemPromptMode: "preset"`) the provider's models
+// belong to the Claude Code agents (`claude`, `claude-plan`) and only to them, in both directions.
+// OpenCode V2 has no per-agent model list — its model picker offers every model to every agent — so
+// the pairing is enforced after the fact: the plugin re-points a session's model when its agent/model
+// selection breaks the pair, the provider refuses a request from any other agent, and OpenCode
+// subagents get a non-acp model instead of inheriting their parent's.
+//
+// Outside exclusive mode OpenCode's own prompt reaches Claude (pointer/replace/append), so any
+// OpenCode agent may use the provider's models and none of this applies.
 
 export interface ModelRef {
   providerID: string;
@@ -22,54 +24,30 @@ export interface PairingState {
   acpAgents: ReadonlySet<string>;
 }
 
-/** Claude Code session modes as claude-agent-acp ≥ 0.31 reports them; used when
- *  discovery returned none. */
-export const FALLBACK_MODES: ReadonlyArray<{ id: string; name: string }> = [
-  { id: "default", name: "Default" },
-  { id: "plan", name: "Plan Mode" },
-  { id: "acceptEdits", name: "Accept Edits" },
-  { id: "auto", name: "Auto" },
-  { id: "dontAsk", name: "Don't Ask" },
-  { id: "bypassPermissions", name: "Bypass Permissions" },
-];
-
-/** What each mode changes. It governs Claude's NATIVE tools only (Task, Skill,
- *  WebSearch, NotebookEdit…): OpenCode's own tools keep the agent's OpenCode rules. */
-const MODE_HINTS: Record<string, string> = {
-  default: "asks before native actions",
-  plan: "research & plan, no edits until the plan is approved",
-  acceptEdits: "accepts native edits without asking",
-  auto: "a classifier approves or denies native actions",
-  dontAsk: "denies native actions that are not pre-approved",
-  bypassPermissions: "never asks for native actions",
-};
-
-/** `claude-<mode>` in lower case: `bypassPermissions` → `claude-bypasspermissions`. */
-export function modeAgentId(mode: string): string {
-  return `claude-${mode.toLowerCase()}`;
+/** Whether the session prompt is preset-only: Claude runs on its own prompt, so the provider is
+ *  reserved for the Claude Code agents. Resolved the same way the provider resolves it (`pointer` by default). */
+export function exclusiveMode(ctrl: { systemPromptMode?: string }): boolean {
+  return (ctrl.systemPromptMode ?? "pointer") === "preset";
 }
 
-/** One agent definition per session mode, `default` first (OpenCode cycles agents in
- *  this order). The plan agent keeps the `high` effort it always had. */
-export function modeAgentDefs(
-  modes: ReadonlyArray<{ id: string; name?: string }>,
-  model: string,
-  base: Record<string, any>,
-): Record<string, any> {
-  const list = modes.length ? [...modes] : [...FALLBACK_MODES];
-  list.sort((a, b) => (a.id === "default" ? -1 : b.id === "default" ? 1 : 0));
-  const defs: Record<string, any> = {};
-  for (const mode of list) {
-    const hint = MODE_HINTS[mode.id];
-    defs[modeAgentId(mode.id)] = {
-      name: `Claude Code (${mode.name ?? mode.id})`,
-      description: `Claude Code (subscription) — ${mode.name ?? mode.id} mode${hint ? `: ${hint}` : ""}`,
+/** The two Claude Code agents of exclusive mode: `claude` (session mode `default`) and `claude-plan`
+ *  (session mode `plan`, keeps the `high` effort it always had). Both run on the provider's model. */
+export function claudeAgentDefs(model: string, base: Record<string, any>): Record<string, any> {
+  return {
+    claude: {
+      name: "Claude Code",
+      description: "Claude Code (subscription) — default mode: asks before native actions",
       model,
-      ...(mode.id === "plan" ? { variant: "high" } : {}),
-      options: { mode: mode.id, ...base },
-    };
-  }
-  return defs;
+      options: { mode: "default", ...base },
+    },
+    "claude-plan": {
+      name: "Claude Code (Plan)",
+      description: "Claude Code (subscription) — plan mode: research & plan, no edits until the plan is approved",
+      model,
+      variant: "high",
+      options: { mode: "plan", ...base },
+    },
+  };
 }
 
 export function isProviderModel(model: ModelRef | undefined, providerID: string): boolean {

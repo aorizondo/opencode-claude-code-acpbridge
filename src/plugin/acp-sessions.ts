@@ -4,7 +4,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import { buildClaudeCodeOptions, resolveConfigDir } from "../acp/claude-config.js";
+import { agentEnv, buildClaudeCodeOptions } from "../acp/claude-config.js";
 import type { DiscoverOptions } from "./discover.js";
 import type { AgentSessionRow, ReplayUpdate } from "./session-import.js";
 
@@ -12,11 +12,12 @@ const MAX_PAGES = 40;
 
 async function withAgent<T>(opts: DiscoverOptions, timeoutMs: number, fn: (c: any, caps: any, updates: ReplayUpdate[]) => Promise<T>): Promise<T> {
   const ctrl = opts.claudeCode ?? {};
-  const env: Record<string, string> = { ...(process.env as Record<string, string>), ...(opts.env ?? {}) };
-  if (opts.claudeExecutable) env.CLAUDE_CODE_EXECUTABLE = opts.claudeExecutable;
-  const configDir = resolveConfigDir(ctrl);
-  if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-  if (opts.streamCloseTimeoutMs) env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = String(opts.streamCloseTimeoutMs);
+  const env = agentEnv({
+    ctrl,
+    pluginEnv: opts.env,
+    claudeExecutable: opts.claudeExecutable,
+    streamCloseTimeoutMs: opts.streamCloseTimeoutMs,
+  });
 
   let agent: ChildProcess | null = null;
   let timer: NodeJS.Timeout | undefined;

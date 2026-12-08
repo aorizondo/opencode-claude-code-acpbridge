@@ -6,7 +6,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import { buildClaudeCodeOptions, resolveConfigDir, type ClaudeCodeControl } from "../acp/claude-config.js";
+import { agentEnv, buildClaudeCodeOptions, listingSources, type ClaudeCodeControl } from "../acp/claude-config.js";
 
 export interface DiscoverOptions {
   command: string;
@@ -18,6 +18,8 @@ export interface DiscoverOptions {
   streamCloseTimeoutMs?: number;
   /** Hard timeout for the whole discovery (ms). Default 30000. */
   timeoutMs?: number;
+  /** List the user's and project's Claude Code agents too (`customAgents`). Ephemeral: the discovery session runs no prompt. */
+  listCustomAgents?: boolean;
 }
 
 export interface DiscoveredModel {
@@ -29,9 +31,21 @@ export interface DiscoveredModel {
 export interface DiscoveredAgent {
   models: DiscoveredModel[];
   modes: Array<{ id: string; name?: string }>;
+  /** The user's own Claude Code agents the agent lists (its `agent` config option; `default` excluded). */
+  customAgents?: Array<{ name: string; description?: string }>;
   promptCaps: Record<string, boolean>;
   currentModelId?: string;
   agentVersion?: string;
+}
+
+/** Options of the discovery session. Listing the custom agents needs the `user` and `project` setting sources
+ *  (claude-agent-acp lists none while its own sources are off). The session runs no prompt, so hooks are off
+ *  for it; nothing set here reaches the runtime sessions. */
+export function discoveryOptions(ctrl: ClaudeCodeControl, listCustomAgents: boolean | undefined): Record<string, unknown> {
+  const base = buildClaudeCodeOptions(ctrl);
+  if (!listCustomAgents) return base;
+  const settings = { ...((base.settings as Record<string, unknown> | undefined) ?? {}), disableAllHooks: true };
+  return { ...base, settingSources: listingSources(ctrl), settings };
 }
 
 const DEBUG = !!process.env.ACP_DEBUG;
@@ -39,11 +53,12 @@ const dbg = (m: string) => { if (DEBUG) process.stderr.write(`[acp-discover] ${m
 
 export async function discoverAgent(opts: DiscoverOptions): Promise<DiscoveredAgent> {
   const ctrl = opts.claudeCode ?? {};
-  const env: Record<string, string> = { ...(process.env as Record<string, string>), ...(opts.env ?? {}) };
-  if (opts.claudeExecutable) env.CLAUDE_CODE_EXECUTABLE = opts.claudeExecutable;
-  const configDir = resolveConfigDir(ctrl);
-  if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-  if (opts.streamCloseTimeoutMs) env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = String(opts.streamCloseTimeoutMs);
+  const env = agentEnv({
+    ctrl,
+    pluginEnv: opts.env,
+    claudeExecutable: opts.claudeExecutable,
+    streamCloseTimeoutMs: opts.streamCloseTimeoutMs,
+  });
 
   let agent: ChildProcess | null = null;
   const cleanup = () => { try { agent?.kill(); } catch { /* ignore */ } };
@@ -92,7 +107,7 @@ export async function discoverAgent(opts: DiscoverOptions): Promise<DiscoveredAg
     const session = await connection.newSession({
       cwd: opts.cwd ?? process.cwd(),
       mcpServers: [],
-      _meta: { claudeCode: { options: buildClaudeCodeOptions(ctrl) } },
+      _meta: { claudeCode: { options: discoveryOptions(ctrl, opts.listCustomAgents) } },
     });
 
     // claude-agent-acp ≥ 0.99 dropped `models` (and session/set_model): the model is a
@@ -103,9 +118,14 @@ export async function discoverAgent(opts: DiscoverOptions): Promise<DiscoveredAg
       : (modelOption?.options ?? []).map((o: any) => ({ id: o.value, name: o.name, description: o.description ?? undefined }));
     const modes = (session?.modes?.availableModes ?? []).map((m: any) => ({ id: m.id, name: m.name }));
     const currentModelId = session?.models?.currentModelId ?? modelOption?.currentValue;
+    // Listed only when the agent has custom agents to offer (its built-ins are filtered out); older agents have no option.
+    const agentOption = (session?.configOptions ?? []).find((o: any) => o?.id === "agent");
+    const customAgents: Array<{ name: string; description?: string }> = (agentOption?.options ?? [])
+      .filter((o: any) => typeof o?.value === "string" && o.value !== "" && o.value !== "default")
+      .map((o: any) => ({ name: String(o.value), description: o.description || undefined }));
 
-    dbg(`agent ${agentVersion} → models: ${models.map((m) => m.id).join(", ") || "(none)"} | caps: ${JSON.stringify(promptCaps)}`);
-    return { models, modes, promptCaps, currentModelId, agentVersion };
+    dbg(`agent ${agentVersion} → models: ${models.map((m) => m.id).join(", ") || "(none)"} | agents: ${customAgents.map((a) => a.name).join(", ") || "(none)"} | caps: ${JSON.stringify(promptCaps)}`);
+    return { models, modes, promptCaps, currentModelId, agentVersion, customAgents };
   })();
 
   try {

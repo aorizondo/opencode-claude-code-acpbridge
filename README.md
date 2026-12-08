@@ -52,7 +52,7 @@ and as a **model provider** (`createACPModelProvider`).
 | **OpenCode** | An open-source coding agent with a TUI, a desktop app and a CLI. They all talk to a local OpenCode **server**. |
 | **Plugin** | A package the OpenCode server loads to add features. You list plugins in `opencode.json`, and OpenCode installs them from npm. |
 | **Provider / model** | Where OpenCode sends prompts, e.g. `anthropic/claude-…`. This package adds a provider, `acp`, whose models (`acp/default`, `acp/sonnet`, …) are served by Claude Code. |
-| **Agent** | A configured assistant in OpenCode (`build`, `plan`, …). This package adds one per Claude Code mode: `claude-default`, `claude-plan`, `claude-acceptedits`, `claude-auto`, `claude-dontask`, `claude-bypasspermissions`. |
+| **Agent** | A configured assistant in OpenCode (`build`, `plan`, …). In `preset` mode this package adds `claude` and `claude-plan`; your own Claude Code agents are added as subagents. |
 | **Tool** | Something the model can call: `read`, `edit`, `bash`, MCP tools… |
 | **Claude Code** | Anthropic's coding agent (the `claude` CLI). Running through it keeps usage on your Pro/Max **subscription**. |
 | **ACP** | The [Agent Client Protocol](https://agentclientprotocol.com), a standard way for an editor or client to drive a coding agent. |
@@ -85,7 +85,8 @@ OpenCode (orchestrator)                 opencode-claude-code-acpbridge          
 - **Claude starts with a "clean brain"**: none of its built-in tools, and none of the skills,
   hooks, agents, plugins or MCP servers in your `~/.claude`. It also gets none of the
   **connectors of your claude.ai account** (Gmail, Drive, …), thanks to `strictMcpConfig`. The
-  injected agents switch some native capabilities back on; see
+  `claude` and `claude-plan` agents (`preset` mode) switch some native capabilities back on; elsewhere you
+  turn them on in the top-level `claudeCode` options. See
   [Tools and the permission bridge](#tools-and-the-permission-bridge).
 - **One persistent Claude Code session per conversation.** After the first turn, only what
   Claude hasn't seen yet is sent, so Claude Code's **prompt cache** is reused instead of
@@ -135,7 +136,7 @@ On start, the plugin **asks the agent which models it offers**, using a short-li
 connection. It fills in their metadata (context, cost, modalities) from
 [models.dev](https://models.dev) and **registers the `acp` provider** at runtime. You'll see
 `acp/default`, `acp/sonnet`, `acp/haiku`… in the model picker, and one `claude-<mode>` agent per
-Claude Code mode (`claude-default`, `claude-plan`…) in the agent picker. Check from a terminal with `opencode models | grep acp/`.
+the `claude` and `claude-plan` agents in the agent picker (`preset` mode). Check from a terminal with `opencode models | grep acp/`.
 
 - **Discovery is cached for 1 hour** in `~/.acp-model-provider/`. Only the first start (or the
   first after the cache expires) pays the 3–5 s it takes to start the agent. Force a refresh
@@ -162,7 +163,7 @@ The first request after that can take a few extra seconds while the package inst
 
 ## First use: agents, models and effort
 
-Pick a **`claude-<mode>`** agent in OpenCode (`claude-default` to start). The `acp/…` models
+In `preset` mode, pick the **`claude`** agent in OpenCode. The `acp/…` models
 belong to those agents only: see [Models are paired with the Claude Code agents](#models-are-paired-with-the-claude-code-agents).
 
 **Models.** The list comes from **your account**, not from this package: it's whatever the
@@ -258,7 +259,7 @@ introduces OpenCode's `<env>` block, for one) are rewritten in the text that is 
 > - The switch to extra usage comes from an Anthropic classifier that reads the system
 >   prompt and recognises a third-party app. The name, the mode or the size don't trigger it.
 > - With `preset`, `scripts/verify-billing.mjs` measures **0 extra usage**, including with
->   the native features the injected agents enable.
+>   the native features the `claude` agents enable.
 > - `scripts/verify-override-billing.mjs` (2026-12-06, Haiku, OpenCode V2's real 70 KB system
 >   prompt captured from a `context` hook): the raw prompt as the system prompt →
 >   `400 Third-party apps now draw from your extra usage`; the same prompt with the `<env>` block
@@ -286,10 +287,11 @@ the provider.
 | `streamCloseTimeoutMs` | `number` | `ACP_STREAM_CLOSE_TIMEOUT_MS` | `600000` | Sets `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` for older agents. `claude-agent-acp` ≥ 0.31 doesn't read it: a pending tool call is bounded by `MCP_TOOL_TIMEOUT` (~27 h by default), so waiting for you to approve a permission never cuts the turn. |
 | `providerId` | `string` | — | `"acp"` | Provider id the models are registered under (see [below](#changing-the-provider-id)). |
 | `name` | `string` | — | `"Claude Code (ACP)"` | Provider display name. |
-| `agents` | `false \| Record` | — | one per mode | `false` injects no agents. A `Record` **replaces** the default `claude-<mode>` definitions entirely, including their native toolset ([details](#agents-and-subagents)). |
-| `agentModel` | `string` | — | `"default"` | Model of the injected agents. |
-| `pairModels` | `boolean` | — | `true` | Reserve the provider's models for the injected agents, and those agents for the provider's models ([details](#models-are-paired-with-the-claude-code-agents)). `false` lets any agent use any model. |
-| `memoryAccess` | `boolean` | — | `true` | Let the Claude Code agents read and write Claude Code's auto memory (`<configDir>/projects/<project>/memory/`, `~/.claude` by default) without an `external_directory` prompt. A deny you configure for that path still wins. `false` asks as before. |
+| `agents` | `false \| Record` | — | `claude`, `claude-plan` in `preset` | `false` injects no agents. A `Record` **replaces** the default `claude` / `claude-plan` definitions entirely, including their native toolset ([details](#agents-and-subagents)). Outside `preset` a Record only adds agents: its `options.mode` is ignored (one log note). |
+| `agentModel` | `string` | — | `"default"` | Model of the injected `claude` / `claude-plan` agents (`preset`). |
+| `pairModels` | `boolean` | — | `true` | In `preset`: reserve the provider's models for the `claude` / `claude-plan` agents, and those agents for the provider's models ([details](#models-are-paired-with-the-claude-code-agents)). `false` lets any agent use any model. Outside `preset` pairing is always off. |
+| `memoryAccess` | `boolean` | — | `true` | Let Claude Code read and write its auto memory (`<configDir>/projects/<project>/memory/`, `~/.claude` by default) without an `external_directory` prompt: in `preset` the Claude Code agents, otherwise requests whose session last ran on the provider. A deny you configure for that path still wins. `false` asks as before. |
+| `claudeAgents` | `boolean` | — | `true` | Register your own Claude Code agents as OpenCode subagents ([details](#your-claude-code-agents)). `false`: none. |
 | `titleFromModel` | `boolean` | — | `false` | Let the model title sessions. By default the plugin titles them from the first user message, with no model call. |
 | `npm` | `string` | — | auto | Package spec the provider is loaded from. Only needed in unusual setups. |
 | `claudeCode` | `object` | — | "clean brain" | How Claude Code runs: the table below. |
@@ -300,13 +302,13 @@ the provider.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `configDir` | `string \| "isolated" \| false` | `false` | `false` uses your `~/.claude`, so sessions started in OpenCode can be resumed with `claude --resume` ([details](#resuming-a-session-in-claude-code)). It doesn't load your ecosystem: `settingSources` / `tools` / `strictMcpConfig` decide that. `"isolated"`: a clean dir under `~/.acp-model-provider/` with your credentials linked in (sessions invisible to `claude --resume`). A path is used as `CLAUDE_CONFIG_DIR` as is. |
+| `configDir` | `string \| "isolated" \| false` | `false` | `false` uses your `~/.claude`, so sessions started in OpenCode can be resumed with `claude --resume` ([details](#resuming-a-session-in-claude-code)). It doesn't load your ecosystem: `settingSources` / `tools` / `strictMcpConfig` decide that. `"isolated"`: a clean dir under `~/.acp-model-provider/` with your credentials linked in (sessions invisible to `claude --resume`). A path is used as `CLAUDE_CONFIG_DIR` as is. Without `configDir`, the agent uses `CLAUDE_CONFIG_DIR` from the plugin's `env` option, then from your environment, then `~/.claude`; the plugin reads its agent files from the same place. |
 | `settingSources` | `("user"\|"project"\|"local")[]` | `[]` | Claude Code settings to load (hooks, agents…). |
 | `tools` | `string[]` | `[]` | Built-in Claude Code tools to enable. `[]` = none. Overrides the toggles below. |
 | `disallowedTools` | `string[]` | — | Built-in tools to forbid. |
 | `allowedTools` | `string[]` | `["mcp__opencode"]` | Tools approved without asking. By default OpenCode's own tools, for **every** agent on this provider, subagents included: OpenCode already authorises them, so there's no double prompt. |
 | `strictMcpConfig` | `boolean` | `true` | Use **only** OpenCode's tool host. Ignores `.claude.json` MCP servers and your **claude.ai account connectors** (Gmail, Drive, Supabase, Notion…). `false` lets those connectors through. |
-| `nativeTools` | `string[]` | — | Native Claude tools that OpenCode doesn't cover, added to `tools`. The injected agents use `["NotebookEdit", "ExitPlanMode", "WebSearch"]`. `ExitPlanMode` is what lets a plan session *leave* plan mode. |
+| `nativeTools` | `string[]` | — | Native Claude tools that OpenCode doesn't cover, added to `tools`. The `claude` / `claude-plan` agents (`preset`) use `["NotebookEdit", "ExitPlanMode", "WebSearch"]`. `ExitPlanMode` is what lets a plan session *leave* plan mode. |
 | `resourceSearch` | `boolean` | — | Enables `ListMcpResources` / `ReadMcpResource`. |
 | `nativeSubagents` | `boolean \| Record` | — | Native subagents (`Task`). `true` adds a `general` subagent that works through OpenCode's tools; a `Record` defines your own. |
 | `nativeSkills` | `boolean \| string[]` | — | Claude Code skills (adds the `Skill` tool). `true` loads `~/.claude/skills` and `~/.claude/agents` (`settingSources: "user"`) with your hooks disabled. A `string[]` preloads only those skills. |
@@ -322,7 +324,7 @@ the provider.
 | `model` | `string` | the OpenCode model id | Claude model: alias (`sonnet`, `haiku`, `opus`, `default`), variant (`sonnet[1m]`) or full id. |
 | `fallbackModel` | `string` | — | Model to use if the primary one fails. |
 | `effort` | `"low"\|"medium"\|"high"\|"xhigh"\|"max"` | agent's default | Reasoning effort. The `#effort` model variants set it too. |
-| `thinking` | `{type:"adaptive"\|"enabled"\|"disabled", display?:"summarized"\|"omitted", budgetTokens?}` | `{type:"adaptive", display:"summarized"}` | Thinking config. Adaptive is the only mode on Opus 4.7+ and the 5.x models (`type:"enabled"` with `budgetTokens` is rejected there), and the default `display:"summarized"` shows Claude's **reasoning block** in OpenCode (those models default to `"omitted"`). `display:"omitted"` or `type:"disabled"` hides it. |
+| `thinking` | `{type:"adaptive"\|"enabled"\|"disabled", display?:"summarized"\|"omitted", budgetTokens?}` | `{type:"adaptive", display:"summarized"}` | Thinking config. Adaptive is the only mode on Opus 4.7+ and the 5.x models (`type:"enabled"` with `budgetTokens` is rejected there), and the default `display:"summarized"` shows Claude's **reasoning block** in OpenCode (those models default to `"omitted"`). `display:"omitted"` or `type:"disabled"` hides it. The agent process also gets `CLAUDE_CODE_THINKING_DISPLAY=summarized` unless your environment or the plugin's `env` sets it. |
 | `maxThinkingTokens` | `number` | — | Deprecated, use `thinking`. |
 
 **Limits, mode and system prompt**
@@ -333,7 +335,7 @@ the provider.
 | `permissionMode` | same values | — | Legacy. The ACP agent ignores it for the session mode: use `mode`. |
 | `maxTurns` | `number` | — | Max agent turns. |
 | `maxBudgetUsd` | `number` | — | Spending cap per turn. |
-| `systemPromptMode` | `"pointer"\|"preset"\|"append"\|"replace"` | `"pointer"` | See [Billing](#billing-subscription-vs-extra-usage). `"preset"` is the opt-out. |
+| `systemPromptMode` | `"pointer"\|"preset"\|"append"\|"replace"` | `"pointer"` | See [Billing](#billing-subscription-vs-extra-usage). `"preset"` is the opt-out, and makes the Claude Code agents exclusive (see [Agents](#agents-and-subagents)). |
 | `basePrompt` | `string` | Claude Code's base instructions (`src/acp/base-prompt.ts`) | Base of the `"pointer"` system prompt. `""` sends the pointer alone. |
 | `forwardEnvContext` | `boolean` | `true` | Under `preset`, `append` and `replace`: forward OpenCode's factual `<env>` / `<available_references>` blocks, in full once per session, then as deltas. Not used under `pointer`, where the whole system prompt travels in the first message. |
 
@@ -391,7 +393,7 @@ hand, so there is only one backend:
 ]
 ```
 
-Auto-registration, resume, the permission bridge and the agents (`claude-default` →
+Auto-registration, resume, the permission bridge and the agents (`claude` →
 `anthropic/default`) then all use that id.
 
 > [!WARNING]
@@ -404,23 +406,45 @@ Auto-registration, resume, the permission bridge and the agents (`claude-default
 
 ## Agents and subagents
 
-The plugin **injects one agent per Claude Code session mode**, as the agent reports them on
-start (model `acp/default`; `claude-default` comes first):
+What the plugin injects depends on `systemPromptMode` (see [Billing](#billing-subscription-vs-extra-usage)):
 
-| Agent | Mode | Native tools (Skill, Task, WebSearch, NotebookEdit…) |
-| --- | --- | --- |
-| `claude-default` | `default` | Every one goes through the [permission bridge](#tools-and-the-permission-bridge): **OpenCode stays the only authority**. |
-| `claude-plan` | `plan` | Claude **plans** (researches, reads, writes the plan) without making changes until you approve it. Effort variant `high`. |
-| `claude-acceptedits` | `acceptEdits` | Native edits are accepted without asking. |
-| `claude-auto` | `auto` | Claude Code's classifier approves or denies each native action. |
-| `claude-dontask` | `dontAsk` | Native actions not pre-approved are denied, never asked. claude-agent-acp ≥ 0.99 no longer reports this mode, so the agent isn't created there. |
-| `claude-bypasspermissions` | `bypassPermissions` | Never asks: the permission bridge is skipped. |
+- **`preset`** (exclusive): two agents, `claude` (session mode `default`) and `claude-plan` (session
+  mode `plan`, effort variant `high`), both on `acp/…` models. The provider serves only them, and
+  they only use the provider's models ([pairing](#models-are-paired-with-the-claude-code-agents)).
+- **`pointer`** (the default), **`replace`** and **`append`**: OpenCode's own prompt reaches Claude, so
+  no Claude Code agent is injected. Any OpenCode agent may use the `acp/…` models, and every request
+  runs in Claude Code's `default` session mode.
 
-They share the same native toolset and differ only in their starting mode. **The mode only
-governs Claude's native tools.** OpenCode's own tools (`bash`, `edit`, `write`, MCP…) always
-run with the OpenCode permissions of the agent, whatever its mode: restrict or open those in
-the `agents` section of your config (below). **Effort** is picked as usual, as a variant of the
-`acp/…` model.
+Outside `preset` there are no Claude Code agents: every request runs the clean brain with the top-level
+`claudeCode` options (see [Native features outside preset](#native-features-outside-preset)), and the
+agent's `mode` is ignored. In `preset` the **mode only governs Claude's native tools** (Skill, Task, WebSearch, NotebookEdit…). Every native
+tool goes through the [permission bridge](#tools-and-the-permission-bridge): OpenCode stays the only
+authority. OpenCode's own tools (`bash`, `edit`, `write`, MCP…) run with the OpenCode permissions of
+the agent. Restrict or open those in the `agents` section of your config (below). **Effort** is picked
+as usual, as a variant of the `acp/…` model.
+
+### Your Claude Code agents
+
+The agents you defined for Claude Code are also OpenCode **subagents**, in every `systemPromptMode`:
+`~/.claude/agents/*.md` (or `<configDir>/agents/`), `.claude/agents/*.md` in the project, and the
+`agents/` folder of each plugin installed for your config (listed in `<configDir>/plugins/installed_plugins.json`;
+the project's installs count only in that project). The agent lists the agents it can load, and the plugin
+reads each one's file:
+
+- a user or project file matches a listed name by its frontmatter `name` (or its file name without
+  `.md`); the project's file wins over the user's. A plugin agent is named `plugin:agent` by Claude
+  Code and matches the file `agent` in that plugin's `agents/` (its frontmatter `name`, or its file name);
+- the body is the system prompt, and the frontmatter `description` (else the one the agent gives) is
+  the description, cut to its first paragraph and 500 characters, before any `<example>` block;
+- the OpenCode id is the Claude name, with `:` turned into `-` (`caveman:reviewer` → `caveman-reviewer`);
+- `model` and `tools` are ignored: a subagent inherits the model like any OpenCode subagent, and
+  OpenCode's tool names differ from Claude Code's. In `preset` the subagent hook keeps these off the
+  provider, as with any other agent;
+- an id OpenCode already has (`build`, your own agent…) is skipped, with a log note.
+
+The agent lists these agents whatever your `settingSources` are: the plugin asks for them in its discovery
+session (with hooks off), and your sessions keep their own sources. So the agents are only OpenCode
+subagents, never loaded into a Claude session. Turn the feature off with `claudeAgents: false`.
 
 To **adjust** them (permissions, model, description), use the `agents` section of your
 OpenCode config, shown just below. To **replace** them with your own agents, use the plugin's
@@ -430,7 +454,7 @@ OpenCode config, shown just below. To **replace** them with your own agents, use
 "plugins": [{ "package": "opencode-claude-code-acpbridge",
   "options": { "command": "claude-agent-acp",
     "agents": {                       // or "agents": false to inject none
-      "claude-default": { "model": "default", "options": { "mode": "default" } },
+      "claude": { "model": "default", "options": { "mode": "default" } },
       "claude-plan":    { "model": "default", "variant": "high", "options": { "mode": "plan" } }
     }
   }
@@ -438,8 +462,8 @@ OpenCode config, shown just below. To **replace** them with your own agents, use
 ```
 
 > [!WARNING]
-> A plugin-level `agents` record **replaces** the built-in definitions (and the pairing then
-> covers exactly the agents you list). Your `options` are all
+> In `preset`, a plugin-level `agents` record **replaces** the built-in `claude` and `claude-plan`
+> definitions (and the pairing then covers exactly the agents you list). Your `options` are all
 > those agents get, so the native toolset of the defaults is gone unless you list it:
 > - `disallowedTools`;
 > - `resourceSearch`, `nativeSubagents`;
@@ -459,7 +483,7 @@ through the plugin's `context` hook. They are applied **live** (`setSessionMode`
 > plugin:
 > ```jsonc
 > "agents": {
->   "claude-default": {
+>   "claude": {
 >     "permissions": [
 >       { "action": "edit", "resource": "*", "effect": "deny" },
 >       { "action": "bash", "resource": "*", "effect": "ask" }
@@ -483,8 +507,8 @@ through the plugin's `context` hook. They are applied **live** (`setSessionMode`
   - Both tools' descriptions steer Claude. If one of your agents relies on native
     `Bash`/`Edit`, it uses OpenCode's tools instead.
 - **OpenCode subagents run on another model.** OpenCode gives a child session its parent's model
-  unless the subagent has its own, and the `acp` models are reserved for the `claude-*` agents.
-  So when a `claude-*` agent launches `general`, `explore`…, the plugin passes the subagent its
+  unless the subagent has its own, and the `acp` models are reserved for the Claude Code agents.
+  So when a Claude Code agent launches `general`, `explore`…, the plugin passes the subagent its
   own model, or OpenCode's default `model` when it has none. Without either (or with
   `model: "acp/…"` in the call), the call fails with a message saying what to set. With
   `pairModels: false`, child sessions inherit `acp` as before and:
@@ -502,7 +526,7 @@ through the plugin's `context` hook. They are applied **live** (`setSessionMode`
   - keep planning.
 
   If you **type** an answer instead, the plan is rejected and your text reaches Claude as
-  feedback. The mode you chose survives switching from `claude-plan` to `claude-default`.
+  feedback. The mode you chose survives switching from `claude-plan` to `claude`.
 - **Resuming without resending history.** `~/.acp-model-provider/sessions.json` maps each
   OpenCode session to its Claude Code session. On reopening, the provider resumes it
   (`resumeSession`) instead of replaying the whole history. Entries older than 30 days are
@@ -514,16 +538,17 @@ through the plugin's `context` hook. They are applied **live** (`setSessionMode`
 
 ### Models are paired with the Claude Code agents
 
-The `acp/…` models are **only for the `claude-*` agents**, and those agents **only use `acp/…`
-models** (`pairModels`, on by default):
+In `preset` mode the `acp/…` models are **only for the `claude` and `claude-plan` agents**, and those
+agents **only use `acp/…` models** (`pairModels`, on by default). Outside `preset` nothing is paired: any
+agent may use them.
 
-- **Switching agent switches the model.** Picking a `claude-*` agent puts the session on that
+- **Switching agent switches the model.** Picking a Claude Code agent puts the session on that
   agent's `acp` model; going back to `build` (or any other agent) puts it back on that agent's
   model, or the last non-`acp` model the session used, or OpenCode's default `model`.
 - **OpenCode's model picker still lists every model for every agent**: V2 has no per-agent model
   list. If you pick a model that breaks the pair, the plugin moves the session back to a valid
   one, and an `acp` request from another agent fails at once with
-  `Claude Code: the model … is reserved for the Claude Code agents (claude-*)…`.
+  `Claude Code: the model … is reserved for the Claude Code agents (claude, claude-plan)…`.
 - **Subagents** never inherit an `acp` model (see above).
 - `pairModels: false` turns all of this off.
 
@@ -531,7 +556,9 @@ models** (`pairModels`, on by default):
 
 ## Tools and the permission bridge
 
-The `claude-*` agents get Claude Code's native power without bypassing OpenCode:
+In `preset` mode the `claude` and `claude-plan` agents get Claude Code's native power without bypassing
+OpenCode. Outside `preset` the agent runs the clean brain: no native tools, unless you turn them on in the
+top-level `claudeCode` options ([below](#native-features-outside-preset)). The permission bridge works the same way.
 
 - **Common tools → OpenCode runs them.** Claude reaches every tool OpenCode exposes through
   MCP: OpenCode's own (`read`, `write`, `bash`, `edit`, `grep`…) and those of your MCP servers.
@@ -540,7 +567,7 @@ The `claude-*` agents get Claude Code's native power without bypassing OpenCode:
   - Claude's own versions are disabled: `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `Glob`,
     `Grep`, `WebFetch`, `TodoWrite`. Whatever Claude reads lands in OpenCode's history, which
     another model may need later.
-- **Native capabilities OpenCode doesn't have**, on by default in the injected agents:
+- **Native capabilities OpenCode doesn't have**, on by default in `claude` / `claude-plan` (`preset`):
   - skills (`Skill`);
   - native subagents (`Task`, working through OpenCode's tools);
   - MCP resource search (`ListMcpResources` / `ReadMcpResource`);
@@ -554,7 +581,7 @@ The `claude-*` agents get Claude Code's native power without bypassing OpenCode:
   arrive while OpenCode is still running the previous step are queued for the next one, never
   dropped; native subagents working in parallel do this, for example.
 - **Context-pruning plugins** ([opencode-dcp](https://www.npmjs.com/package/@p4r4d0xb0x/opencode-dcp)).
-  The plugin denies `compress` to the `claude-*` agents. DCP rewrites OpenCode's copy of
+  The plugin denies `compress` to the Claude Code agents. DCP rewrites OpenCode's copy of
   the history, but the Claude Code session keeps its own context, so pruning only caused
   divergences and replays. DCP keeps working for your other agents.
 - **The permission bridge.** When Claude (or a native subagent) wants a **native** tool,
@@ -565,7 +592,7 @@ The `claude-*` agents get Claude Code's native power without bypassing OpenCode:
     `agents.<name>.permissions`; `action: "*"` defaults are ignored.
   - Anything not covered opens the dialog: the bridge **fails closed**.
   - `Always allow` answers are stored in `~/.acp-model-provider/always.json`.
-  - The bridge needs the agent **not** to be in `bypassPermissions`: `claude-bypasspermissions`
+  - The bridge needs the agent **not** to be in `bypassPermissions`: a bypass-mode agent
     runs native tools without asking anyone.
 - **The classic "clean brain"**, where OpenCode runs everything and there are no native tools:
   use `mode: "bypassPermissions"` with no native toggles, or a manual provider with
@@ -573,12 +600,33 @@ The `claude-*` agents get Claude Code's native power without bypassing OpenCode:
 
 ---
 
+### Native features outside preset
+
+Outside `preset` the top-level `claudeCode` options are all the agent gets: the defaults are the clean
+brain. To turn native features on for every request (what the `claude` agents have in `preset`), set them there:
+
+```jsonc
+"options": { "command": "claude-agent-acp", "claudeCode": {
+  "systemPromptMode": "pointer",
+  "projectMemory": true,                                  // CLAUDE.md / AGENTS.md of the project
+  "nativeSkills": true,                                   // ~/.claude/skills, hooks off
+  "nativeSubagents": true,                                // Task, through OpenCode's tools
+  "resourceSearch": true,                                 // ListMcpResources / ReadMcpResource
+  "nativeTools": ["NotebookEdit", "ExitPlanMode", "WebSearch"],
+  "disallowedTools": ["Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "WebFetch", "TodoWrite"]
+} }
+```
+
+`disallowedTools` keeps Claude's own copies of OpenCode's tools (`Bash`, `Read`, …) off, the same list the
+preset agents use: without it Claude could act through its own `Bash` or `Write`, outside OpenCode's permissions.
+`settingSources` stays the raw switch for the user's and project's settings and hooks.
+
 ## Switching models mid-session, and token cost
 
 OpenCode sends the **full** history on every call, while an ACP session keeps **state**. The
 provider keeps one Claude Code session per conversation and sends it **only what it hasn't
 seen**. Claude's prompt cache lives with that session, so the session is recreated as rarely
-as possible. You can switch between a `claude-*` agent (on `acp`) and any other agent and
+as possible. You can switch between a Claude Code agent (on `acp`) and any other agent and
 model in the same conversation, in both directions, and carry on.
 
 - **Claude's own answer isn't sent back.** OpenCode stores Claude's reply and resends it on the
@@ -593,13 +641,13 @@ model in the same conversation, in both directions, and carry on.
 - **Usage limit.** If your Claude quota runs out, the error says so plainly and isn't retried
   in a loop:
   `Claude Code: usage limit reached (resets: <when>). Switch to another agent in OpenCode (not
-  claude-*) to continue with its model; the Claude Code session is kept for when you come back.`
+  Claude Code agents) to continue with its model; the Claude Code session is kept for when you come back.`
 - **Typing while Claude works** (*steer*), or **interrupting and typing something else**, both
   work:
   - your message reaches Claude, through Claude Code's own queue or together with the pending
     tool result;
   - an interrupted turn is cancelled on the agent before the new one starts.
-- **Changing agent** (`claude-default` ↔ `claude-plan` …) or **toolset** keeps the session,
+- **Changing agent** (`claude` ↔ `claude-plan` …) or **toolset** keeps the session,
   live. Moving to an agent with **another native profile** forks the session.
 - **Changing `acp` model** (opus ↔ sonnet) keeps the session (`session/set_model`).
 - **Compaction.** Claude compacts its own session before OpenCode would (`autoCompactPct`). If
@@ -677,17 +725,17 @@ per turn decision.
 | --- | --- |
 | `Model not found: acp/…` | OpenCode didn't load your config, or auto-registration failed. Run `opencode debug config`: it must list your document with `plugins`. With `ACP_DEBUG=1`, look for `[acp-plugin] auto-registered provider 'acp' … — models: …` at startup. For a local directory plugin with no `loading plugin` line, the root `index.js` is missing: run `npm run build`. |
 | Auto-registration adds no models | Run `npx opencode-claude-code-acpbridge sync claude-agent-acp` to see what the agent reports and to refresh the cache. If the agent can't find the `claude` binary, set `claudeExecutable`. |
-| `API Error: 400 … extra usage` | The system prompt triggered Anthropic's classifier. Use `systemPromptMode: "preset"` (the opt-out from the `pointer` default) or a `claude-*` agent. Typical causes: `append`/`replace`, or an agent from another plugin with an aggressive system prompt. See [Billing](#billing-subscription-vs-extra-usage). |
+| `API Error: 400 … extra usage` | The system prompt triggered Anthropic's classifier. Use `systemPromptMode: "preset"` (the opt-out from the `pointer` default) or a Claude Code agent. Typical causes: `append`/`replace`, or an agent from another plugin with an aggressive system prompt. See [Billing](#billing-subscription-vs-extra-usage). |
 | `Authentication required` | Claude Code isn't logged in, or the isolated config dir has no credentials. Run `claude` and log in; with `configDir: "isolated"` the provider links `~/.claude/.credentials.json` automatically. |
 | Claude says it has no `read` / doesn't use the tools | The internal MCP server must run with `node` (on the `PATH`). Override with `ACP_RUNTIME_NODE`. |
-| `Claude Code: usage limit reached …` | Your subscription limit. Switch to another agent (not `claude-*`) and come back later: the session is kept. |
-| `Claude Code: the model … is reserved for the Claude Code agents` | An `acp` model was used by another agent. Pick a `claude-*` agent, or another model for that agent. See [pairing](#models-are-paired-with-the-claude-code-agents). |
+| `Claude Code: usage limit reached …` | Your subscription limit. Switch to another agent (not a Claude Code agent) and come back later: the session is kept. |
+| `Claude Code: the model … is reserved for the Claude Code agents` | An `acp` model was used by another agent. Pick a Claude Code agent, or another model for that agent. See [pairing](#models-are-paired-with-the-claude-code-agents). |
 | Many `shadow-diff` lines in the log | With `historyMode: "shadow"`, each one is a turn where the new fingerprint would have decided differently. If they're all `legacy: diverged` → `anchors: append`, `"v2"` would save those replays. |
 | Token usage out of control / `cacheR` at 0 | With `ACP_DEBUG=1`, look for `dropping session … —` on every turn, which names the reason. See [Switching models](#switching-models-mid-session-and-token-cost). |
 | Context keeps growing and OpenCode doesn't compact | Only the `[1m]` models advertise a 1M window, and OpenCode won't compact until close to it. Use the regular model for earlier compaction. |
 | No reasoning block | Check that `thinking` isn't `display:"omitted"` / `type:"disabled"`, and look in the log for a note saying an `effort` value could not be applied. |
 | Claude doesn't ask you, it assumes | It asks through OpenCode's `question` tool, so the agent must be allowed to use it (the injected agents are). |
-| Claude doesn't search the web | The injected agents include the **native** `WebSearch`, in case OpenCode's `websearch` isn't available. |
+| Claude doesn't search the web | In `preset`, the `claude` agents include the **native** `WebSearch`, in case OpenCode's `websearch` isn't available. Elsewhere add `nativeTools: ["WebSearch"]` to `claudeCode`. |
 | Slow with many tools | With hundreds of tools each step can take ~1 min. Reduce the tools exposed with the agent's `permissions` ruleset. |
 | Your version isn't the one running / log says `configured more than once with different specs` | Another config (typically a remote/organization one) declares the plugin with another spec. OpenCode keeps the first layer that loads it (remote before yours) and drops the other as `Duplicate plugin ID`. Use the **same** spec in every config: then one copy runs, with your options. |
 | A turn stops with `Step interrupted` after a long silence | OpenCode V2 stops running sessions after 60 min with no recorded event in their directory (streamed text doesn't count); a suspended laptop hits it on wake. Send the message again: the Claude Code session is kept. |
@@ -706,8 +754,8 @@ npx opencode-claude-code-acpbridge sync claude-agent-acp
 | Status | Feature |
 | --- | --- |
 | ✅ | Streaming chat, with Claude's **reasoning block** shown in OpenCode (summarized thinking by default). |
-| ✅ | **Native capabilities plus permission bridge**: skills, subagents, MCP resource search and project memory, each native action approved through OpenCode's `question` dialog. All on the **subscription** (verified). |
-| ✅ | **Clean-brain mode** (`mode: "bypassPermissions"`, no native toggles): no native tools, no claude.ai connectors, only OpenCode's tools. |
+| ✅ | **Native capabilities plus permission bridge** (`claude` / `claude-plan`, `preset`): skills, subagents, MCP resource search and project memory, each native action approved through OpenCode's `question` dialog. All on the **subscription** (verified). |
+| ✅ | **Clean brain** (the default outside `preset`): no native tools, no claude.ai connectors, only OpenCode's tools. |
 | ✅ | **Auto-registration** with models.dev metadata, refreshable with `npx opencode-claude-code-acpbridge sync`. |
 | ✅ | **Persistent session per conversation** (prompt cache), **resume across restarts**, several conversations and subagents at once on one agent process, idle sessions closed automatically. |
 | ✅ | **Token usage**: OpenCode sees the **real** context size, including on tool steps. |
@@ -761,7 +809,7 @@ npm test               # tsc + node --test
 - **Run your checkout in OpenCode**: point the plugin at the repository directory,
   `"plugins": [{ "package": "/path/to/opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }]`.
   OpenCode loads `<dir>/index.*`, and the root `index.js` re-exports `dist/`, so build first.
-- **Smoke test**: `opencode run --standalone --agent claude-default -m acp/default "…"` in a test
+- **Smoke test**: `opencode run --standalone --agent claude -m acp/default "…"` in a test
   project. The bridge's `question` dialog needs the interactive TUI.
 - The package also exports `createACPProviderFromEnv`. It is the upstream
   `@mcpc-tech/acp-ai-provider` without tool orchestration, if you only want plain chat.
@@ -799,7 +847,7 @@ src/
   plugin/
     index.ts            # Plugin.define: provider.transform (acp), agent.transform (claude-<mode> + rules),
                         #   context/compaction/generate hooks, title (no model), session.revert.* → clearLink
-    pairing.ts          # one agent per mode; acp models ↔ claude-* agents (pairTarget, subagentDecision)
+    pairing.ts          # one agent per mode; acp models ↔ Claude Code agents agents (pairTarget, subagentDecision)
     bridge-rules.ts     # per-agent rule store + always.json; fail-closed evaluate() (ignores action:"*")
     discover.ts         # short-lived ACP connection → models / modes / capabilities
     catalog.ts          # models.dev metadata + effort variants → Model.Info[]

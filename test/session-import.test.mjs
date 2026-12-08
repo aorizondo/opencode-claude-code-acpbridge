@@ -73,3 +73,12 @@ test("setImportedLink: length 0 + flag; the next setLink drops the flag", async 
   setLink("ses_i", "claude-1", 2, undefined, undefined, "/proj");
   assert.equal(getLink("ses_i").imported, undefined);
 });
+
+test("renderImported: without an agent (outside preset) the notice says it continues on this provider", () => {
+  const text = renderImported({ sessionId: "s2", cwd: "/p", ocSession: "ses_10", messages: 3 });
+  assert.match(text, /continue on this provider/);
+  assert.doesNotMatch(text, /with the `/);
+  const named = renderImported({ sessionId: "s2", cwd: "/p", ocSession: "ses_10", messages: 3, agent: "claude" });
+  assert.match(named, /continue with the `claude` agent/);
+});
+

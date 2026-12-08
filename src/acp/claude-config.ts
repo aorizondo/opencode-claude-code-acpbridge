@@ -257,6 +257,65 @@ export function resolveConfigDir(ctrl: ClaudeCodeControl): string | undefined {
   return ctrl.configDir;
 }
 
+const nonEmpty = (value: string | undefined): string | undefined => (value ? value : undefined);
+
+/**
+ * The Claude Code config dir the agent process ends up with, and so the one every file read by the
+ * bridge (agents, plugins, memory, transcripts) must come from. Same precedence as the spawn env:
+ * the `configDir` option (`"isolated"` → its prepared dir, a path → verbatim) wins; else
+ * `CLAUDE_CONFIG_DIR` from the plugin's `env` option (which overrides the inherited environment);
+ * else the inherited `CLAUDE_CONFIG_DIR`; else `~/.claude`. Empty values count as unset.
+ */
+export function claudeConfigDirOf(
+  ctrl: ClaudeCodeControl,
+  pluginEnv?: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined> = process.env,
+): string {
+  return resolveConfigDir(ctrl) || nonEmpty(pluginEnv?.CLAUDE_CONFIG_DIR) || nonEmpty(inherited.CLAUDE_CONFIG_DIR) || join(homedir(), ".claude");
+}
+
+/**
+ * The setting sources the custom-agent listing uses: the runtime's own, plus `user` and `project`. claude-agent-acp
+ * lists the user's and the project's agents only while those sources are on, so the listing and the agent files
+ * read for OpenCode subagents both use this set (the runtime sessions keep their own sources).
+ */
+export function listingSources(ctrl: ClaudeCodeControl): string[] {
+  const base = (buildClaudeCodeOptions(ctrl).settingSources as string[] | undefined) ?? [];
+  return [...new Set([...base, "user", "project"])];
+}
+
+/** Defaults for the agent process, applied unless the user set them (inherited env or the plugin's `env`). */
+export function applyAgentEnvDefaults(env: Record<string, string>): void {
+  // claude-agent-acp (dist/session-env.js) reads this: `summarized` makes the thinking block show in OpenCode.
+  if (!env.CLAUDE_CODE_THINKING_DISPLAY) env.CLAUDE_CODE_THINKING_DISPLAY = "summarized";
+}
+
+/**
+ * The environment of every agent process the bridge spawns (runtime, discovery, the session helpers). One
+ * builder for all of them, so the bridge's own readers and the spawned agent can't disagree: the inherited
+ * env, then the plugin's `env` over it (empty values count as unset, so they never hide an inherited value),
+ * `CLAUDE_CODE_EXECUTABLE`, `CLAUDE_CONFIG_DIR` exactly as `claudeConfigDirOf` resolves it (left unset when
+ * nothing sets it: the agent then uses `~/.claude` itself), and the defaults.
+ */
+export function agentEnv(opts: {
+  ctrl: ClaudeCodeControl;
+  pluginEnv?: Record<string, string | undefined>;
+  inherited?: Record<string, string | undefined>;
+  claudeExecutable?: string;
+  streamCloseTimeoutMs?: number;
+}): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const source of [opts.inherited ?? process.env, opts.pluginEnv ?? {}]) {
+    for (const [key, value] of Object.entries(source)) if (value) env[key] = value;
+  }
+  if (opts.claudeExecutable) env.CLAUDE_CODE_EXECUTABLE = opts.claudeExecutable;
+  const configDir = resolveConfigDir(opts.ctrl);
+  if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
+  if (opts.streamCloseTimeoutMs) env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = String(opts.streamCloseTimeoutMs);
+  applyAgentEnvDefaults(env);
+  return env;
+}
+
 /** General subagent that completes a delegated task using the AVAILABLE tools
  *  (OpenCode's, inherited from the parent) — keeps subagent work orchestrated and
  *  permission-bridged instead of assuming native shell/file access. */

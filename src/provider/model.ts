@@ -39,11 +39,7 @@ import type {
   LanguageModelV3Content,
 } from "@ai-sdk/provider";
 import { McpHost, type McpToolDef } from "../acp/mcp-host.js";
-import {
-  buildClaudeCodeOptions,
-  resolveConfigDir,
-  type ClaudeCodeControl,
-} from "../acp/claude-config.js";
+import { agentEnv, buildClaudeCodeOptions, claudeConfigDirOf, type ClaudeCodeControl } from "../acp/claude-config.js";
 import { BASE_PROMPT, POINTER_PROMPT } from "../acp/base-prompt.js";
 import { sanitizeHarnessText, systemUpdate } from "../acp/harness.js";
 import { setLink, updateUsage } from "../plugin/sessions.js";
@@ -209,7 +205,7 @@ interface TurnState {
   isChild?: boolean;
   /** The OpenCode agent of this turn has the `question` tool (unknown → assume yes). */
   hasQuestion?: boolean;
-  /** OpenCode agent driving this turn (`claude-default`, `claude-plan`, …), for logs
+  /** OpenCode agent driving this turn (`claude`, `claude-plan`, …), for logs
    *  and for the notice shown when the agent leaves plan mode on its own. */
   ocAgent?: string;
   /** One key per NON-SYSTEM message the ACP agent has already been told about.
@@ -440,7 +436,7 @@ export function limitError(err: unknown): APICallError | undefined {
   // QuotaExceeded and fails at once, so the user can switch models right away.
   // (APICallError.isInstance matches by a global symbol, so the host's AI SDK copy accepts it.)
   return new APICallError({
-    message: `Claude Code: usage limit reached${when ? ` (resets: ${when})` : ""}. Switch to another agent in OpenCode (not claude-*) to continue with its model; the Claude Code session is kept for when you come back.`,
+    message: `Claude Code: usage limit reached${when ? ` (resets: ${when})` : ""}. Switch to another model in OpenCode to continue; the Claude Code session is kept for when you come back.`,
     url: "acp://claude-code",
     requestBodyValues: {},
     statusCode: 402,
@@ -451,12 +447,12 @@ export function limitError(err: unknown): APICallError | undefined {
 }
 
 /** A request from an agent other than the Claude Code ones: the plugin pairs this
- *  provider's models with its `claude-*` agents (see plugin/pairing.ts) and flags the
+ *  provider's models with its Claude Code agents (see plugin/pairing.ts) and flags the
  *  call with `pairedAgent: false`. A 400 with `x-should-retry: false`, so OpenCode
  *  fails the turn at once with the message instead of retrying it. */
 export function pairingError(agent: unknown, modelId: string): APICallError {
   return new APICallError({
-    message: `Claude Code: the model ${modelId} is reserved for the Claude Code agents (claude-*), and agent "${String(agent ?? "?")}" cannot use it. Switch to a claude-* agent, or pick another model for this agent.`,
+    message: `Claude Code: the model ${modelId} is reserved for the Claude Code agents (claude, claude-plan), and agent "${String(agent ?? "?")}" cannot use it. Switch to a Claude Code agent, or pick another model for this agent.`,
     url: "acp://claude-code",
     requestBodyValues: {},
     statusCode: 400,
@@ -1145,7 +1141,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
 
   /** Directory Claude Code keeps its projects (and transcripts) in. */
   private claudeConfigDir(): string {
-    return resolveConfigDir(this.config.claudeCode ?? {}) ?? join(homedir(), ".claude");
+    return claudeConfigDirOf(this.config.claudeCode ?? {}, this.config.env);
   }
 
   /** `session/fork`. Without `at`: the whole session of `sessionId`. With a checkpoint: the
@@ -2205,11 +2201,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
 
   private async connect() {
     const ctrl = this.config.claudeCode ?? {};
-    const env: Record<string, string> = { ...(process.env as Record<string, string>), ...(this.config.env ?? {}) };
-    if (this.config.claudeExecutable) env.CLAUDE_CODE_EXECUTABLE = this.config.claudeExecutable;
-    const configDir = resolveConfigDir(ctrl);
-    if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-    if (this.config.streamCloseTimeoutMs) env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = String(this.config.streamCloseTimeoutMs);
+    // Same builder as discovery and the session helpers (see agentEnv): reader and agent agree on the config dir.
+    const env = agentEnv({
+      ctrl,
+      pluginEnv: this.config.env,
+      claudeExecutable: this.config.claudeExecutable,
+      streamCloseTimeoutMs: this.config.streamCloseTimeoutMs,
+    });
     // Claude compacts its own session before OpenCode's threshold (context − 32k), so
     // OpenCode's compaction — which forces a new session elsewhere — rarely triggers.
     const pct = ctrl.autoCompactPct ?? 75;

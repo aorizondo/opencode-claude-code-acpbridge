@@ -758,7 +758,7 @@ test("#23: leaving the plan agent after approving with acceptEdits keeps acceptE
 test("2c: a usage-limit failure becomes a clear, non-retryable error", async () => {
   const { limitError } = await import("../dist/provider/model.js");
   const e = limitError(new Error("Claude AI usage limit reached|1792700000"));
-  assert.match(e.message, /usage limit reached.*Switch to another agent/);
+  assert.match(e.message, /usage limit reached.*Switch to another model/);
   // OpenCode >= 2.1 retries unclassified errors; 402 + x-should-retry:false → QuotaExceeded, no retry.
   const { APICallError } = await import("@ai-sdk/provider");
   assert.ok(APICallError.isInstance(e));

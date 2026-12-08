@@ -2,48 +2,44 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setup, opts, user, run, textOf } from "./helpers.mjs";
 
-const { modeAgentDefs, modeAgentId, pairTarget, subagentDecision, FALLBACK_MODES } = await import("../dist/plugin/pairing.js");
+const { claudeAgentDefs, exclusiveMode, pairTarget, subagentDecision } = await import("../dist/plugin/pairing.js");
 const { agentDefs } = await import("../dist/plugin/index.js");
-
-const DISCOVERED = [
-  { id: "auto", name: "Auto" },
-  { id: "default", name: "Default" },
-  { id: "acceptEdits", name: "Accept Edits" },
-  { id: "plan", name: "Plan Mode" },
-  { id: "dontAsk", name: "Don't Ask" },
-  { id: "bypassPermissions", name: "Bypass Permissions" },
-];
 
 const acp = (id = "default", variant) => ({ providerID: "acp", id, ...(variant ? { variant } : {}) });
 const zen = (id = "big-pickle") => ({ providerID: "opencode", id });
 
 function state(models = {}) {
-  const agentModels = new Map(Object.entries({ "claude-default": acp(), "claude-plan": acp("default", "high"), build: undefined, ...models }));
-  return { providerID: "acp", agentModels, acpAgents: new Set(["claude-default", "claude-plan"]) };
+  const agentModels = new Map(Object.entries({ claude: acp(), "claude-plan": acp("default", "high"), build: undefined, ...models }));
+  return { providerID: "acp", agentModels, acpAgents: new Set(["claude", "claude-plan"]) };
 }
 
-test("agents: one per discovered mode, default first, mode is the only difference", () => {
-  const defs = agentDefs({}, DISCOVERED);
-  assert.deepEqual(Object.keys(defs), [
-    "claude-default", "claude-auto", "claude-acceptedits", "claude-plan", "claude-dontask", "claude-bypasspermissions",
-  ]);
-  for (const [id, def] of Object.entries(defs)) {
-    assert.equal(modeAgentId(def.options.mode), id);
-    assert.equal(def.model, "default");
-    const { mode: _m, ...rest } = def.options;
-    assert.deepEqual(rest, (({ mode: _x, ...r }) => r)(defs["claude-default"].options));
-  }
-  assert.equal(defs["claude-plan"].variant, "high");
-  assert.equal(defs["claude-default"].variant, undefined);
-  assert.equal(defs["claude-bypasspermissions"].name, "Claude Code (Bypass Permissions)");
+test("agents: exclusive mode is the preset prompt only (pointer by default, as the provider resolves it)", () => {
+  assert.equal(exclusiveMode({ systemPromptMode: "preset" }), true);
+  assert.equal(exclusiveMode({}), false);
+  assert.equal(exclusiveMode({ systemPromptMode: "pointer" }), false);
+  assert.equal(exclusiveMode({ systemPromptMode: "replace" }), false);
+  assert.equal(exclusiveMode({ systemPromptMode: "append" }), false);
 });
 
-test("agents: no discovered modes → the known six; agentModel and options.agents still apply", () => {
-  assert.equal(Object.keys(agentDefs({}, [])).length, FALLBACK_MODES.length);
-  assert.equal(agentDefs({ agentModel: "sonnet" }, DISCOVERED)["claude-plan"].model, "sonnet");
+test("agents: exclusive set is exactly `claude` (default mode) and `claude-plan` (plan mode, high effort)", () => {
+  const defs = agentDefs({});
+  assert.deepEqual(Object.keys(defs), ["claude", "claude-plan"]);
+  assert.equal(defs.claude.options.mode, "default");
+  assert.equal(defs["claude-plan"].options.mode, "plan");
+  assert.equal(defs["claude-plan"].variant, "high");
+  assert.equal(defs.claude.variant, undefined);
+  assert.equal(defs.claude.model, "default");
+  // The shared options ride along, identical for both: they differ only in the mode.
+  const { mode: _m1, ...claudeRest } = defs.claude.options;
+  const { mode: _m2, ...planRest } = defs["claude-plan"].options;
+  assert.deepEqual(claudeRest, planRest);
+  assert.equal(agentDefs({ agentModel: "sonnet" }).claude.model, "sonnet");
+  assert.deepEqual(Object.keys(claudeAgentDefs("default", {})), ["claude", "claude-plan"]);
+});
+
+test("agents: an explicit `agents` record replaces the built-in set", () => {
   const custom = { mine: { model: "opus", options: { mode: "plan" } } };
-  assert.equal(agentDefs({ agents: custom }, DISCOVERED), custom);
-  assert.deepEqual(Object.keys(modeAgentDefs([{ id: "default" }], "default", {})), ["claude-default"]);
+  assert.equal(agentDefs({ agents: custom }), custom);
 });
 
 test("pairing: Claude Code agent on another provider's model → its own acp model", () => {
@@ -51,7 +47,7 @@ test("pairing: Claude Code agent on another provider's model → its own acp mod
   assert.deepEqual(pairTarget(s, { agent: "claude-plan", model: zen() }, zen()), acp("default", "high"));
   assert.equal(pairTarget(s, { agent: "claude-plan", model: acp("opus") }, zen()), undefined);
   // An agent whose own model was overridden to another provider still lands on acp.
-  assert.deepEqual(pairTarget(state({ "claude-default": zen() }), { agent: "claude-default", model: zen() }, undefined), acp());
+  assert.deepEqual(pairTarget(state({ "claude": zen() }), { agent: "claude", model: zen() }, undefined), acp());
 });
 
 test("pairing: any other agent on an acp model → its own model, else the fallback", () => {
@@ -94,7 +90,7 @@ test("provider: a call flagged pairedAgent:false fails at once, non-retryable", 
       (e) => e.statusCode === 400 && e.isRetryable === false && e.responseHeaders["x-should-retry"] === "false" && /reserved for the Claude Code agents/.test(e.message) && /"build"/.test(e.message),
     );
     // Flag absent (programmatic use) or true → served as usual.
-    const r = run(model, opts([user("hola")], { agent: "claude-default", extra: { pairedAgent: true } }));
+    const r = run(model, opts([user("hola")], { agent: "claude", extra: { pairedAgent: true } }));
     const ns = await agent.next("newSession");
     await agent.next("prompt", (e) => e.sessionId === ns.sessionId);
     await agent.chunk(ns.sessionId, "ok");
@@ -121,7 +117,7 @@ test("factory: effort variants share one orchestrator (one agent process)", asyn
 test("effort: variants switch live on one session; no variant restores the session's own effort", async () => {
   const { agent, model, done } = setup({ agent: { effort: "medium" } });
   const turn = async (prompt, extra, sid) => {
-    const r = run(model, opts(prompt, { session: "ses_eff", agent: "claude-default", extra }));
+    const r = run(model, opts(prompt, { session: "ses_eff", agent: "claude", extra }));
     if (!sid) sid = (await agent.next("newSession")).sessionId;
     await agent.next("prompt", (e) => e.sessionId === sid);
     await agent.chunk(sid, "ok");

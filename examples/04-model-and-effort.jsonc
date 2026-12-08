@@ -20,7 +20,7 @@
   ],
   "agents": {
     // Maximum quality for the built-in agent: Opus with the maximum effort.
-    "claude-default": { "model": "acp/default#max" },
+    "claude": { "model": "acp/default#max" },
     // A fast extra agent, declared in OpenCode's own `agents` section: Haiku with low
     // effort. It runs on the acp provider with the plain profile (OpenCode's tools, no
     // native Claude Code extras such as skills or native subagents). An agent configured

@@ -1,17 +1,16 @@
 {
   // Minimal config (OpenCode V2 only). The plugin asks Claude Code which models it
-  // offers, registers the `acp` provider with them, and adds one agent per Claude
-  // Code mode: `claude-default`, `claude-plan`, `claude-acceptedits`, `claude-auto`,
-  // `claude-dontask`, `claude-bypasspermissions`. The `acp/…` models are reserved for
-  // those agents (`pairModels`). Usage counts against your Claude
-  // SUBSCRIPTION (systemPromptMode "preset" is the default).
+  // offers and registers the `acp` provider with them. With `systemPromptMode: "preset"`
+  // it adds two agents, `claude` and `claude-plan`, and the `acp/…` models are reserved
+  // for them (`pairModels`). The default (`pointer`) adds no agent: any agent may use the
+  // `acp/…` models. Usage counts against your Claude SUBSCRIPTION.
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     { "package": "opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }
   ]
-  // How to use it: in the TUI pick the "claude-default" agent (it brings the
+  // How to use it: in the TUI pick the "claude" agent (it brings the
   // "acp/default" model). From the command line:
-  //   opencode run --agent claude-default -m acp/default "…"
+  //   opencode run --agent claude -m acp/default "…"
   // If the `claude` binary is not found automatically, add to "options":
   //   "claudeExecutable": "/path/to/claude"
   // Local development: "package" can be the DIRECTORY of your checkout instead of
