@@ -8,6 +8,63 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-08
+
+### Changed
+
+- **The Claude Code agents exist only in `preset` mode.** With `systemPromptMode: "preset"` the plugin
+  injects `claude` (session mode `default`) and `claude-plan` (session mode `plan`, effort variant `high`),
+  and the provider serves only them. The mode agents `claude-default`, `claude-acceptedits`,
+  `claude-auto`, `claude-dontask` and `claude-bypasspermissions` are no longer created. **Rename**
+  `claude-default` to `claude` in your `agents` section and in `opencode run --agent`; `claude-plan` is
+  unchanged. A config that still references a retired id gets one log note.
+- **Outside `preset` (`pointer`, `replace`, `append`) the clean brain is what every request gets.** No
+  agent is injected, any OpenCode agent may use the provider's models, and each request runs with the
+  top-level `claudeCode` options only. **Upgrading from 0.16.x:** `claude-default` and the other mode
+  agents used to carry the native toolset: Claude's `CLAUDE.md` project memory, your Claude Code skills,
+  `Task`, `WebSearch`, `ExitPlanMode`, `NotebookEdit` and MCP resource search. Those are now on only in
+  `preset`, through `claude` / `claude-plan`. To have them in `pointer`, `replace` or `append`, set them in
+  the top-level `claudeCode` options: `projectMemory: true`, `nativeSkills: true`, `nativeSubagents: true`,
+  `resourceSearch: true`, `nativeTools: ["NotebookEdit", "ExitPlanMode", "WebSearch"]`, and the
+  `disallowedTools` list the preset agents use (README, "Native features outside preset").
+- The session mode of every request outside `preset` is `default` (or `claudeCode.mode`). An agent's `mode`
+  is ignored; an explicit `agents` record that sets `options.mode` gets one log note.
+- **Memory access** follows the same split: in `preset` the Claude Code agents get it; otherwise the
+  requests whose session's latest primary request ran on the provider do.
+- **One resolver and one env builder for Claude's config dir.** The `configDir` option, then
+  `CLAUDE_CONFIG_DIR` from the plugin's `env` option (an empty value counts as unset), then your
+  environment, then `~/.claude`. The agent process, the discovery, the session helpers, the memory
+  directory, the transcripts and the agent files all come from there. The memory directory and the agent
+  files used to ignore the plugin's `env`.
+- **`/session-import-acp` outside `preset`** switches the new session to the provider's model
+  (`acp/<agentModel>`), so the first prompt resumes the Claude Code session.
+- The usage-limit and reserved-model messages name `claude` / `claude-plan`, not `claude-*`.
+
+### Added
+
+- **Your Claude Code agents are OpenCode subagents** (`claudeAgents`, default `true`, in every mode). The
+  agents Claude Code offers are read from their `.md` files:
+  - yours: `<configDir>/agents/` (recursively) and `.claude/agents/` in the project; the project's wins;
+  - plugins: `plugin:agent` (how Claude Code names them) resolves through
+    `<configDir>/plugins/installed_plugins.json` (version 2): the installed plugin's `agents/` folder, read
+    directly, one level, from the plugin's own name (its `.claude-plugin/plugin.json`, else the part of its
+    marketplace key before `@`). A project-scoped install counts only in its project. Marketplaces and stale
+    cache versions are not read. The OpenCode id is the Claude name with `:` turned into `-`.
+  - Frontmatter: `name` and `description`, with JSON and single-quote escapes, folded and plain multi-line
+    values, and an empty block. The frontmatter `description` wins over the one the agent gives; both are cut
+    to the first paragraph before any `<example>`, at most 500 characters. `model` and `tools` are ignored:
+    subagents inherit the model like any OpenCode subagent.
+  - An id OpenCode or another plugin already has is skipped with a note. The plugin's own agents are updated
+    on reload and removed once no longer listed.
+  - The agent lists its user and project agents whatever the runtime `settingSources` are: discovery runs
+    once with those sources and hooks off, and the runtime sessions keep their own sources. Turn it off with
+    `claudeAgents: false`.
+- **Discovery cache.** Models, modes and caps are cached once for all projects. The custom-agent listing is
+  cached per project, and re-read when the mtimes of the agent directories or `installed_plugins.json`
+  change, so a new agent file shows up without waiting for the TTL (nested directories are not watched).
+- **Summarized thinking for the agent process:** `CLAUDE_CODE_THINKING_DISPLAY=summarized`, unless your
+  environment or the plugin's `env` sets it.
+
 ## [0.16.2] — 2026-12-07
 
 ### Changed
