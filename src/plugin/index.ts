@@ -6,6 +6,7 @@ import { discoverAgent, type DiscoveredAgent } from "./discover.js";
 import { loadAnthropicCatalog, buildModelsInfo } from "./catalog.js";
 import { readCacheKeyed, readCacheEntry, writeCache, writeCacheEntry } from "./cache.js";
 import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
+import { forkInfoOf, forkParentOf, type ForkInfo } from "./fork.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
 import { BRIDGE_NOTICE } from "../provider/history.js";
 import { selectImport, renderImportList, buildTranscript, renderImported, importDescription } from "./session-import.js";
@@ -419,6 +420,22 @@ export const ACPPlugin = Plugin.define({
       directories.set(sessionID, dir);
       return dir;
     };
+    // The fork relation of each OpenCode session (`Session.Info.fork`), looked up once: a fork
+    // of a linked session starts its agent session from the parent's, not from a replay.
+    const forks = new Map<string, ForkInfo | null>();
+    const forkOfSession = async (sessionID: string): Promise<ForkInfo | undefined> => {
+      if (forks.has(sessionID)) return forks.get(sessionID) ?? undefined;
+      let info: ForkInfo | undefined;
+      try {
+        info = forkInfoOf(await ctx.session.get({ sessionID: sessionID as any }));
+      } catch (e) {
+        dbg(`session ${sessionID}: fork relation unknown (${e instanceof Error ? e.message : String(e)})`);
+        return undefined;
+      }
+      if (forks.size > 500) forks.delete(forks.keys().next().value!);
+      forks.set(sessionID, info ?? null);
+      return info;
+    };
     const inject = (kind: "primary" | "compaction" | "generate") => async (event: any) => {
         if (event.model.providerID !== providerId) return;
         const sid = String(event.sessionID);
@@ -446,6 +463,13 @@ export const ACPPlugin = Plugin.define({
           if (link.sentHash) event.options.resumeSentHash = link.sentHash;
           if (link.sysHash) event.options.resumeSysHash = link.sysHash;
           if (link.checkpoints?.length) event.options.resumeCheckpoints = link.checkpoints;
+        } else {
+          // No link yet: a session OpenCode forked from a linked one. The provider decides whether
+          // the parent's agent session can be forked (see provider/fork.ts); the parent is only
+          // offered when it has a link, so an unlinked parent replays as before.
+          const fork = await forkOfSession(sid);
+          const parent = fork && forkParentOf(getLink(fork.parentID));
+          if (fork && parent) event.options.forkOf = { parent, boundary: fork.boundary };
         }
         // Outside exclusive mode every request runs in the configured session mode (`default` unless set):
         // an agent never changes it, and no agent option may set `mode`.

@@ -65,7 +65,7 @@ class McpClient {
 }
 
 /**
- * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean }} [opts]
+ * @param {{ promptQueueing?: boolean, resumeFails?: boolean, forkFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean }} [opts]
  *  promptQueueing (default true) mirrors claude-agent-acp 0.31: a prompt sent while
  *  another is running resolves the running one with `end_turn` and takes over.
  *  lazyTools (default false): on `tools/list_changed` the agent does not re-fetch the list;
@@ -123,6 +123,7 @@ export function createFakeAgent(opts = {}) {
       return {};
     },
     async unstable_forkSession(params) {
+      if (opts.forkFails) throw new Error("fork not possible");
       const s = await openSession(`s${++seq}`, params, "forkSession");
       emit({ type: "forked", from: params.sessionId, sessionId: s.id });
       return { sessionId: s.id };

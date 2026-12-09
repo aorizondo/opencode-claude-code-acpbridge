@@ -8,6 +8,18 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **A session forked in OpenCode forks the linked Claude Code session.** When OpenCode creates a session as a
+  fork (`session.fork`) of a session the bridge has linked, the new session no longer opens a fresh agent
+  session and replays the whole history into it: the parent's agent session is forked (ACP `session/fork`), so
+  the fork keeps the parent's prompt cache and only the messages after the cut are sent. The cut is the parent's
+  whole sent history when the fork holds it (checked against the registry's history proof), or the newest rewind
+  point both agree on otherwise (cursor-based on claude-agent-acp ≥ 0.109, as for smart revert). The fork
+  inherits the parent's id prefixes, instructions hash and rewind points up to the cut. Any other case, an
+  unknown boundary, an unlinked parent or a failed fork, replays as before; the decision is logged as
+  `fork-of-parent` or `fork-of-parent-skipped` with its reason.
+
 ## [0.17.0] — 2026-12-08
 
 ### Changed

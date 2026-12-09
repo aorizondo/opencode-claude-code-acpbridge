@@ -51,6 +51,7 @@ import {
   pickCheckpoint, prefixHash, sharedExtent, stripInjected, systemText, verifiedCheckpoint, type Checkpoint,
 } from "./history.js";
 import { lastAssistantUuid, transcriptPath, userAfter } from "./transcript.js";
+import { planParentFork } from "./fork.js";
 
 const log = logger("acp-orchestrator");
 const dbg = log.dbg;
@@ -892,7 +893,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // create a fresh session and replay the full history.
     const resumeId: string | undefined = po.resumeId;
     let resumeLen: number = typeof po.resumeLen === "number" ? po.resumeLen : 0;
-    const resumePrefixes: string[] = Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [];
+    let resumePrefixes: string[] = Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [];
     const resumeCps: Checkpoint[] = Array.isArray(po.resumeCheckpoints)
       ? po.resumeCheckpoints.filter((c: any) => c && typeof c.uuid === "string" && typeof c.sid === "string" && typeof c.at === "number")
       : [];
@@ -975,6 +976,48 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         }
       }
     }
+    // (3b) A session OpenCode forked from a linked one (`session.fork`): fork the PARENT's agent
+    // session instead of replaying the history into a new one. The fork carries the parent's
+    // transcript, so its prompt cache survives and only the messages after the cut are sent.
+    // Any failure falls through to the replay below, as before.
+    if (!sessionId && !resumeId && po.forkOf) {
+      const plan = planParentFork(po.forkOf, hist, convKey);
+      if (plan.kind === "skip") {
+        this.decide(options, { decision: "fork-of-parent-skipped", reason: plan.reason, parent: po.forkOf?.parent?.acpSessionId });
+      } else {
+        const at = plan.kind === "checkpoint" ? plan.cp : undefined;
+        const parentCwd = plan.parent.cwd || this.defaultCwd();
+        const meta: any = { claudeCode: { options: sessionOptions(ctrl, parentCwd) } };
+        const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl);
+        if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
+        try {
+          const forked = await this.forkSessionAt(plan.parent.acpSessionId, parentCwd, [serverConfig], meta, at);
+          if (!forked?.sessionId) throw new Error("fork returned no sessionId");
+          sessionId = forked.sessionId;
+          replayFull = false;
+          cwd = parentCwd;
+          resumeLen = plan.kind === "whole" ? plan.len : plan.cp.at;
+          carriedCps = (plan.parent.checkpoints ?? []).filter((c) => c.at < resumeLen);
+          // A whole fork's transcript holds the parent's instructions as the parent last wrote them;
+          // a cut fork's may be older, so it restates them once.
+          if (plan.kind === "whole") seedSysHash = plan.parent.sysHash;
+          resumePrefixes = (plan.parent.idPrefixes ?? []).map(String);
+          defaultEffort = effortOption(forked);
+          this.decide(options, {
+            decision: "fork-of-parent", session: sessionId, parent: plan.parent.acpSessionId, cut: plan.kind, at: resumeLen,
+          });
+          note(`session ${plan.parent.acpSessionId} → fork ${sessionId} (fork of a linked session, context kept) — resumable with: claude --resume ${sessionId}`);
+        } catch (e) {
+          // The ACP SDK rejects with a RequestError that is not an `Error` instance: its message and
+          // `data.details` carry the cause.
+          const err = e as { message?: unknown; data?: { details?: unknown } } | null;
+          const reason = `fork failed: ${[err?.message ?? String(e), err?.data?.details].filter(Boolean).join(" — ")}`;
+          this.decide(options, { decision: "fork-of-parent-skipped", reason, parent: plan.parent.acpSessionId });
+          dbg(`fork of ${plan.parent.acpSessionId} failed (${reason}) — new session instead`);
+        }
+      }
+    }
+
     if (!sessionId) {
       // OpenCode's system prompt → _meta.systemPrompt (preset/append/replace).
       const meta: any = { claudeCode: { options: sessionOptions(ctrl, cwd) } };
