@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { discoverAgent, type DiscoveredAgent } from "./discover.js";
 import { loadAnthropicCatalog, buildModelsInfo } from "./catalog.js";
-import { readCacheKeyed, readCacheEntry, writeCache, writeCacheEntry } from "./cache.js";
+import { readCacheKeyed, readCacheEntry, readCacheKeyedStale, readCacheEntryStale, writeCache, writeCacheEntry } from "./cache.js";
 import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
 import { BRIDGE_NOTICE } from "../provider/history.js";
@@ -28,6 +28,22 @@ const DISCOVERY_TTL = 60 * 60 * 1000; // 1h
 /** Registro del provider en vuelo por providerId: si la config recarga dos veces
  *  en paralelo, la segunda reutiliza la promesa en vez de correr check+add en carrera. */
 const providerRegisterInflight = new Map<string, Promise<unknown>>();
+
+/** Descubrimiento en vuelo por modelKey / listingKey: con muchas instancias del plugin
+ *  cargando a la vez, comparten un solo spawn en vez de lanzar una tormenta de agentes. */
+const discoveryInflight = new Map<string, Promise<DiscoveredAgent>>();
+const listingInflight = new Map<string, Promise<ListedAgent[]>>();
+
+/** Single-flight: una sola ejecución por key mientras está en vuelo; al asentarse se libera. */
+function singleFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> {
+  const existing = map.get(key);
+  if (existing) return existing;
+  const p = run().finally(() => {
+    if (map.get(key) === p) map.delete(key);
+  });
+  map.set(key, p);
+  return p;
+}
 
 function hash(s: string): string {
   let h = 5381;
@@ -253,16 +269,32 @@ export const ACPPlugin = Plugin.define({
         let discovered = readCacheKeyed<DiscoveredAgent>("discovery.json", DISCOVERY_TTL, modelKey);
         let listed: ListedAgent[] | null = listingKey ? readCacheEntry<ListedAgent[]>("custom-agents.json", DISCOVERY_TTL, listingKey) : [];
         if (discovered) dbg("discovery from cache");
-        if (!discovered || listed === null) {
-          const fresh = await discoverAgent({ ...discOpts, listCustomAgents } as any);
-          if (!discovered) {
+        if (!discovered) {
+          try {
+            const fresh = await singleFlight(discoveryInflight, modelKey, () =>
+              discoverAgent({ ...discOpts, listCustomAgents } as any));
             const { customAgents: _listed, ...models } = fresh;
             discovered = models;
             writeCache("discovery.json", discovered, modelKey);
+            listed = fresh.customAgents ?? [];
+            if (listingKey) writeCacheEntry("custom-agents.json", listingKey, listed);
+          } catch (e) {
+            // Discovery failed: keep the provider with the last known models even if expired.
+            discovered = readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey);
+            if (listed === null && listingKey) listed = readCacheEntryStale<ListedAgent[]>("custom-agents.json", listingKey);
+            dbg(`discovery failed${discovered ? " — using stale cache" : ""}: ${e instanceof Error ? e.message : String(e)}`);
           }
-          listed = fresh.customAgents ?? [];
-          if (listingKey) writeCacheEntry("custom-agents.json", listingKey, listed);
+        } else if (listingKey !== undefined && listed === null) {
+          try {
+            listed = await singleFlight(listingInflight, listingKey, async () =>
+              (await discoverAgent({ ...discOpts, listCustomAgents } as any)).customAgents ?? []);
+            writeCacheEntry("custom-agents.json", listingKey, listed);
+          } catch (e) {
+            listed = readCacheEntryStale<ListedAgent[]>("custom-agents.json", listingKey);
+            dbg(`custom agents listing failed: ${e instanceof Error ? e.message : String(e)}`);
+          }
         }
+        if (listed === null) listed = [];
         for (const warning of compatibilityWarnings({ opencode: ctx.app?.version, agent: discovered?.agentVersion }))
           log.note(`compat: ${warning}`);
 

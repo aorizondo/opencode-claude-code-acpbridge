@@ -16,7 +16,7 @@ export interface DiscoverOptions {
   claudeCode?: ClaudeCodeControl;
   claudeExecutable?: string;
   streamCloseTimeoutMs?: number;
-  /** Hard timeout for the whole discovery (ms). Default 30000. */
+  /** Hard timeout for the whole discovery (ms). Default 60000. */
   timeoutMs?: number;
   /** List the user's and project's Claude Code agents too (`customAgents`). Ephemeral: the discovery session runs no prompt. */
   listCustomAgents?: boolean;
@@ -63,7 +63,7 @@ export async function discoverAgent(opts: DiscoverOptions): Promise<DiscoveredAg
   let agent: ChildProcess | null = null;
   const cleanup = () => { try { agent?.kill(); } catch { /* ignore */ } };
 
-  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const timeoutMs = opts.timeoutMs ?? 60_000;
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`discovery timed out after ${timeoutMs}ms`)), timeoutMs);

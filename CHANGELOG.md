@@ -8,6 +8,17 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.17.2] — 2026-12-17
+
+### Fixed
+
+- **Concurrent plugin instances no longer storm the ACP agent at startup.** With the 1 h discovery
+  cache expired, every instance ran its own `discoverAgent`; when many directories load at once most
+  spawns exceeded the 30 s timeout, discovery failed and the `acp` provider registered no models, so
+  the Claude Code models disappeared from the picker. Discovery and the custom-agent listing are now
+  single-flight per process, the default discovery timeout is 60 s, and a failed discovery falls back
+  to the last cached models (TTL ignored) so the provider keeps its models.
+
 ## [0.17.1] — 2026-12-17
 
 ### Fixed

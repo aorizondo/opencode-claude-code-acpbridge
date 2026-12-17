@@ -31,6 +31,11 @@ export function readCacheKeyed<T>(name: string, ttlMs: number, key: string): T |
   }
 }
 
+/** Like `readCacheKeyed`, ignoring the TTL: the last known data even if expired. */
+export function readCacheKeyedStale<T>(name: string, key: string): T | null {
+  return readCacheKeyed<T>(name, Infinity, key);
+}
+
 export function writeCache(name: string, data: unknown, key?: string): void {
   try {
     mkdirSync(DIR, { recursive: true });
@@ -57,6 +62,11 @@ export function readCacheEntry<T>(name: string, ttlMs: number, key: string): T |
   } catch {
     return null;
   }
+}
+
+/** Like `readCacheEntry`, ignoring the TTL: the last known data even if expired. */
+export function readCacheEntryStale<T>(name: string, key: string): T | null {
+  return readCacheEntry<T>(name, Infinity, key);
 }
 
 export function writeCacheEntry<T>(name: string, key: string, data: T, max = 50): void {

@@ -1,0 +1,126 @@
+// Discovery resilience: single-flight across concurrent plugin instances (one spawn),
+// and stale-cache fallback when discovery fails so the provider still registers models.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import "./helpers.mjs";
+
+// models.dev is a network call: point it at a closed port so the catalog falls back at once.
+process.env.OPENCODE_MODELS_URL = "http://127.0.0.1:9";
+const { ACPPlugin } = await import("../dist/plugin/index.js");
+
+const FAKE = fileURLToPath(new URL("./fake-acp-agent.mjs", import.meta.url));
+const root = mkdtempSync(join(tmpdir(), "acp-discovery-"));
+let seq = 0;
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h) ^ s.charCodeAt(i);
+  return (h >>> 0).toString(36);
+}
+
+function setupPlugin({ options = {}, env = {}, added = [] }) {
+  const disposable = () => ({ dispose: async () => {} });
+  const store = new Map([["build", { id: "build", name: "build", permissions: [], mode: "primary" }]]);
+  const editorFor = {
+    list: () => [...store.values()],
+    get: (id) => store.get(id),
+    default() {},
+    remove(id) { store.delete(id); },
+    update(id, fn) {
+      if (!store.has(id)) store.set(id, { id, name: id, permissions: [], mode: "primary" });
+      fn(store.get(id));
+    },
+  };
+  const ctx = {
+    options: { ...options, env },
+    app: { version: "2.0.99" },
+    provider: { transform: async (fn) => fn({ get: () => undefined, add(entry) { added.push(entry); } }) },
+    agent: { transform: async (fn) => fn(editorFor) },
+    session: {
+      hook: async () => disposable(),
+      get: async () => ({ location: { directory: "/work/app" } }),
+    },
+    event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
+    permission: { hook: async () => disposable() },
+    tool: { hook: async () => disposable() },
+  };
+  return ACPPlugin.setup(ctx);
+}
+
+test("discovery: an expired cache still registers the last known models when discovery fails", async () => {
+  const dir = join(root, `config-${seq++}`);
+  const fail = join(root, `fail-${seq++}.mjs`);
+  // Answers `initialize` with a JSON-RPC error so discoverAgent rejects at once.
+  writeFileSync(fail, [
+    `import { createInterface } from "node:readline";`,
+    `createInterface({ input: process.stdin }).on("line", (line) => {`,
+    `  let msg; try { msg = JSON.parse(line); } catch { return; }`,
+    `  if (msg.id !== undefined && msg.method === "initialize")`,
+    `    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "discovery boom" } }) + "\\n");`,
+    `});`,
+  ].join("\n"));
+  const command = process.execPath;
+  const args = [fail];
+  const claudeExecutable = "/bin/true";
+  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claudeExecutable, v: 3 }));
+  const cacheDir = join(homedir(), ".acp-model-provider");
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(join(cacheDir, "discovery.json"), JSON.stringify({
+    ts: Date.now() - 2 * 60 * 60 * 1000, // expired (TTL is 1h)
+    key: modelKey,
+    data: {
+      models: [{ id: "claude-sonnet-stale", name: "Stale Sonnet" }],
+      modes: [],
+      promptCaps: {},
+      agentVersion: "0.112.0",
+    },
+  }));
+
+  const added = [];
+  const cleanup = await setupPlugin({
+    options: { command, args, claudeExecutable, claudeCode: { configDir: dir } },
+    added,
+  });
+  try {
+    const models = added[0]?.models ?? [];
+    assert.ok(models.some((m) => String(m.id) === "claude-sonnet-stale"), `expected stale model, got ${models.map((m) => String(m.id))}`);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("discovery: concurrent plugin instances share a single spawn", async () => {
+  const dir = join(root, `config-${seq++}`);
+  const spawnLog = join(root, `spawns-${seq++}.log`);
+  const script = join(root, `count-${seq++}.mjs`);
+  writeFileSync(script, [
+    `import { appendFileSync } from "node:fs";`,
+    `appendFileSync(process.env.SPAWN_LOG, "x\\n");`,
+    `await import(process.env.REAL_FAKE);`,
+  ].join("\n"));
+  const options = {
+    command: process.execPath,
+    args: [script],
+    claudeExecutable: "/bin/true",
+    claudeCode: { configDir: dir },
+  };
+  const env = { SPAWN_LOG: spawnLog, REAL_FAKE: pathToFileURL(FAKE).href, FAKE_CUSTOM_AGENTS: "[]" };
+
+  const addedA = [];
+  const addedB = [];
+  const pa = setupPlugin({ options, env, added: addedA });
+  const pb = setupPlugin({ options, env, added: addedB });
+  const [cleanupA, cleanupB] = await Promise.all([pa, pb]);
+  try {
+    const spawns = readFileSync(spawnLog, "utf8").split("\n").filter(Boolean);
+    assert.equal(spawns.length, 1, "both instances must share one discoverAgent spawn");
+    assert.ok(addedA[0]?.models?.length || addedB[0]?.models?.length, "provider registered with models");
+  } finally {
+    await cleanupA();
+    await cleanupB();
+  }
+});
