@@ -1054,6 +1054,43 @@ test("#16: reported usage is the live context size, not the turn's sum of reques
   } finally { done(); }
 });
 
+test("#16b: a fresh session's tool steps (no cache ratios yet) never bill the whole context as uncached", async () => {
+  const { agent, model, done } = setup();
+  try {
+    // child/lane shape: ONE prompt, several tool steps, no earlier turn → no lastUsage
+    const hist = [SYS, user("go")];
+    const t1 = await first(agent, model, hist, { session: "ses_u2" });
+    await agent.usage(t1.sid, 40_000);
+    const tool1 = agent.callTool(t1.sid, "bash", { command: "x" });
+    const parts1 = await t1.r.done;
+    const u1 = finishOf(parts1).usage.inputTokens;
+    assert.equal(u1.total, 40_000);
+    assert.equal(u1.noCache, undefined, "first request: split unknown, not invented as uncached");
+    assert.equal(u1.cacheRead, undefined);
+    const [c1] = callsOf(parts1);
+    const h2 = [...hist, asst(call(c1.toolCallId, "bash")), result(c1.toolCallId, "bash", "ok")];
+    const r2 = run(model, opts(h2, { session: "ses_u2" }));
+    await tool1;
+    await agent.usage(t1.sid, 45_000);
+    const tool2 = agent.callTool(t1.sid, "bash", { command: "y" });
+    const parts2 = await r2.done;
+    const u2 = finishOf(parts2).usage.inputTokens;
+    assert.equal(u2.total, 45_000);
+    assert.equal(u2.cacheRead, 40_000, "the previous request's context is the cached prefix");
+    assert.equal(u2.noCache, 5_000, "only the growth is uncached input");
+    const [c2] = callsOf(parts2);
+    const r3 = run(model, opts([...h2, asst(call(c2.toolCallId, "bash")), result(c2.toolCallId, "bash", "ok")], { session: "ses_u2" }));
+    await tool2;
+    await agent.usage(t1.sid, 46_000);
+    await agent.chunk(t1.sid, "fin");
+    // an agent that reports a zeroed usage on the final response must not flip it back
+    agent.endTurn(t1.sid, { stopReason: "end_turn", usage: { inputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 10 } });
+    const u3 = finishOf(await r3.done).usage.inputTokens;
+    assert.equal(u3.cacheRead, 45_000);
+    assert.ok(u3.cacheRead > u3.noCache, "context stays mostly cached");
+  } finally { done(); }
+});
+
 // ------------------------------------------------- COMPACTION -----------------
 
 const CKPT = "<conversation-checkpoint>\nResumen: el usuario pidió A y B.\n</conversation-checkpoint>";

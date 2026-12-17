@@ -197,6 +197,11 @@ interface TurnState {
   contextUsed?: number;
   /** Context window of the session (`usage_update.size`). */
   contextSize?: number;
+  /** Context size (input part) reported by the last `finish` of this session: the prefix
+   *  the next request of the session finds already cached. Lets a step with no cache
+   *  ratios (a fresh/child session mid-turn, before any PromptResponse.usage) still split
+   *  its input instead of billing the whole context as uncached. */
+  lastReportedInput?: number;
   /** Context occupancy when acpbridge last ran a `/compact` on its own (see selfCompact). */
   selfCompactedAt?: number;
   /** OpenCode session id — kept so end-of-turn can persist `lastUsage` to the registry. */
@@ -1705,6 +1710,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const used = t.contextUsed;
     if (used === undefined) return turn ? mapUsage(turn) : emptyUsage(); // agent without usage_update
     if (used === 0) {
+      t.lastReportedInput = undefined;
       // just compacted: tiny but non-zero, so OpenCode keeps this step as its anchor
       return { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 0, text: 0 } } as LanguageModelV3Usage;
     }
@@ -1713,8 +1719,27 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const input = used - out;
     const nc = ratios.inputTokens ?? 0, cr = ratios.cachedReadTokens ?? 0, cw = ratios.cachedWriteTokens ?? 0;
     const all = nc + cr + cw;
-    const cacheRead = all ? Math.round((input * cr) / all) : 0;
-    const cacheWrite = all ? Math.round((input * cw) / all) : 0;
+    const prev = t.lastReportedInput;
+    t.lastReportedInput = input;
+    if (!all) {
+      // No cache ratios yet: a fresh (child/lane) session mid-turn, or an agent reporting
+      // zeros. Never bill the whole context as uncached. What the session already sent on
+      // its previous request is the cached prefix of this one (provider prefix cache);
+      // only the growth is new input. With no earlier request (or the context shrank,
+      // e.g. an agent-side compaction) the split is unknown: report the total alone.
+      if (prev !== undefined && prev > 0 && prev <= input) {
+        return {
+          inputTokens: { total: input, noCache: input - prev, cacheRead: prev, cacheWrite: 0 },
+          outputTokens: { total: out, text: out },
+        } as LanguageModelV3Usage;
+      }
+      return {
+        inputTokens: { total: input, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: out, text: out },
+      } as LanguageModelV3Usage;
+    }
+    const cacheRead = Math.round((input * cr) / all);
+    const cacheWrite = Math.round((input * cw) / all);
     return {
       inputTokens: { total: input, noCache: Math.max(0, input - cacheRead - cacheWrite), cacheRead, cacheWrite },
       outputTokens: { total: out, text: out },

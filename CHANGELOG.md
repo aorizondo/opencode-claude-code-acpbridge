@@ -8,6 +8,18 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-12-17
+
+### Fixed
+
+- **Child/lane sessions no longer report their whole context as uncached input.** A tool-call step
+  that ends before any `PromptResponse.usage` (the normal case in a subagent session, which is one
+  prompt with many tool steps) had no cache ratios, so `usageNow` billed the full context as
+  `input` with `cache.read = cache.write = 0`. OpenCode then priced every step at full input rate
+  (a $23 oracle lane that Claude Code's own transcripts show as almost fully cached). The previous
+  request's context is now reported as the cached prefix and only the growth as new input; with no
+  earlier request the cache split is left unknown instead of zero.
+
 ## [0.17.0] — 2026-12-08
 
 ### Changed
