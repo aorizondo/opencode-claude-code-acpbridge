@@ -19,6 +19,16 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
   reaches the provider's agents through a process-global registry, since OpenCode may load the two
   as separate module instances.
 
+### Fixed
+
+- **Models announce their real context window.** The window came from models.dev, which doesn't
+  know the account: `acp/haiku` was announced with 200k while Claude Code runs it with 1M, so
+  OpenCode's usage meter and compaction were off. The window Claude Code reports at the end of each
+  turn (`result.modelUsage[].contextWindow`, forwarded as `usage_update.size`) is now kept per model
+  (`context-windows.json`) and applied with a model transform + reload. `/context` is not used: before
+  a real request it answers with a provisional figure. New option `contextWindows`: an object sets
+  windows by hand, `false` keeps the catalogue figures.
+
 ## [0.17.2] — 2026-12-17
 
 ### Fixed

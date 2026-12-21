@@ -22,7 +22,7 @@ function hash(s) {
   return (h >>> 0).toString(36);
 }
 
-function setupPlugin({ options = {}, env = {}, added = [] }) {
+function setupPlugin({ options = {}, env = {}, added = [], model }) {
   const disposable = () => ({ dispose: async () => {} });
   const store = new Map([["build", { id: "build", name: "build", permissions: [], mode: "primary" }]]);
   const editorFor = {
@@ -40,6 +40,7 @@ function setupPlugin({ options = {}, env = {}, added = [] }) {
     app: { version: "2.0.99" },
     provider: { transform: async (fn) => fn({ get: () => undefined, add(entry) { added.push(entry); } }) },
     agent: { transform: async (fn) => fn(editorFor) },
+    ...(model ? { model } : {}),
     session: {
       hook: async () => disposable(),
       get: async () => ({ location: { directory: "/work/app" } }),
@@ -123,4 +124,44 @@ test("discovery: concurrent plugin instances share a single spawn", async () => 
     await cleanupA();
     await cleanupB();
   }
+});
+
+test("context windows: a reported window is cached, applied by the model transform and reloaded", async () => {
+  const { contextWindowListeners } = await import("../dist/provider/model.js");
+  const dir = join(root, `config-${seq++}`);
+  const command = process.execPath;
+  const args = [join(root, "unused.mjs")];
+  const claude = "/bin/true";
+  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claude, v: 3 }));
+  const cacheDir = join(homedir(), ".acp-model-provider");
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(join(cacheDir, "discovery.json"), JSON.stringify({
+    ts: Date.now(), key: modelKey,
+    data: { models: [{ id: "default", name: "Default" }, { id: "haiku", name: "Haiku" }], modes: [], promptCaps: {}, agentVersion: "0.112.0" },
+  }));
+
+  let transform;
+  let reloaded;
+  const reload = new Promise((r) => { reloaded = r; });
+  const added = [];
+  const cleanup = await setupPlugin({
+    options: { command, args, claudeExecutable: claude, claudeAgents: false, claudeCode: { configDir: dir }, contextWindows: { default: 500_000 } },
+    added,
+    model: { transform: async (fn) => { transform = fn; return { dispose: async () => {} }; }, reload: async () => reloaded() },
+  });
+  try {
+    assert.ok(transform, "model transform registered");
+    for (const fn of contextWindowListeners()) fn("haiku", 1_000_000);
+    await Promise.race([reload, new Promise((_, rej) => setTimeout(() => rej(new Error("no reload")), 5000))]);
+    const models = new Map((added[0]?.models ?? []).map((m) => [String(m.id), { ...m, limit: { ...m.limit } }]));
+    assert.equal(models.get("haiku").limit.context, 200_000, "catalogue figure before");
+    transform({ get: (p, id) => (p === "acp" ? models.get(id) : undefined), update: (p, id, fn) => fn(models.get(id)) });
+    assert.equal(models.get("haiku").limit.context, 1_000_000, "learned window");
+    assert.equal(models.get("default").limit.context, 500_000, "user override");
+    const cache = readFileSync(join(cacheDir, "context-windows.json"), "utf8");
+    assert.ok(cache.includes("1000000"), "learned window cached");
+  } finally {
+    await cleanup();
+  }
+  assert.equal([...contextWindowListeners()].length, 0, "listener removed on dispose");
 });

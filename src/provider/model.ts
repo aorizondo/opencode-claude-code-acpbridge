@@ -182,6 +182,8 @@ interface TurnState {
   /** Model last applied with session/set_model: switching opus ↔ sonnet keeps the
    *  session (and its transcript) instead of spawning another agent. */
   appliedModel?: string;
+  /** OpenCode model id of the latest turn: the window Claude Code reports belongs to it. */
+  ocModel?: string;
   /** Mode REQUESTED on the previous turn. When the request itself changes (the user
    *  reselects the plan agent), `modeChangedByAgent` is cleared so the new request wins. */
   requestedMode?: string;
@@ -490,6 +492,17 @@ const ORCHESTRATORS = Symbol.for("opencode-claude-code-acpbridge.orchestrators")
 export function liveOrchestrators(): Set<{ restart(): Promise<RestartReport> }> {
   const g = globalThis as any;
   return (g[ORCHESTRATORS] ??= new Set());
+}
+
+/** Listeners of the context window Claude Code reports per OpenCode model id (the plugin's
+ *  `contextWindows`). Process-global for the same reason as the orchestrators. */
+const WINDOW_LISTENERS = Symbol.for("opencode-claude-code-acpbridge.contextWindowListeners");
+export function contextWindowListeners(): Set<(modelId: string, size: number) => void> {
+  const g = globalThis as any;
+  return (g[WINDOW_LISTENERS] ??= new Set());
+}
+function reportContextWindow(modelId: string, size: number) {
+  for (const fn of contextWindowListeners()) { try { fn(modelId, size); } catch { /* listener's problem */ } }
 }
 
 /** A turn failed by `/restart-acp`: non-retryable (OpenCode >= 2.1 retries anything it can't
@@ -894,6 +907,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           if (ocSession) live.ocSession = ocSession;
           if (po.ocAgent) live.ocAgent = String(po.ocAgent);
           live.hasQuestion = typeof po.hasQuestion === "boolean" ? po.hasQuestion : undefined;
+          live.ocModel = this.callModel.get(options) ?? this.modelId;
           await this.applySessionConfig(live, ctrl);
           // The tail opens with the agent's OWN previous answer (V2 stores it after we
           // sent the prompt): it already has it, so it isn't sent back.
@@ -1110,6 +1124,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.byAcpSession.set(sessionId, t);
     this.evictIdleSessions();
     this.startSweeper();
+    t.ocModel = this.callModel.get(options) ?? this.modelId;
     await this.applySessionConfig(t, ctrl);
     // The state of the agent before the tail goes out: where a later revert can rewind to.
     if (!replayFull && ctrl.smartRevert !== false) this.recordCheckpoint(t, hist, resumeLen);
@@ -1638,6 +1653,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   private onPromptDone(t: TurnState, resp: { stopReason?: string; usage?: any }) {
+    // After a completed turn the agent's latest `usage_update.size` is the window Claude Code
+    // really used (`result.modelUsage[].contextWindow`): the plugin announces it to OpenCode.
+    if (!t.aborted && resp && resp.stopReason !== "cancelled" && t.contextSize && t.ocModel) reportContextWindow(t.ocModel, t.contextSize);
     if (!t.controller) {
       // Finished while detached. After an abort that's just the cancellation landing;
       // otherwise keep it, so the next stream of this turn can still be finished.

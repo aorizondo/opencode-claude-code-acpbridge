@@ -8,6 +8,7 @@ import { readCacheKeyed, readCacheEntry, readCacheKeyedStale, readCacheEntryStal
 import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
 import { renderRestart } from "./restart-command.js";
+import { effectiveWindows, learnWindow } from "./context-windows.js";
 import { BRIDGE_NOTICE } from "../provider/history.js";
 import { selectImport, renderImportList, buildTranscript, renderImported, importDescription } from "./session-import.js";
 import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
@@ -16,7 +17,7 @@ import { claudeAgentDefs, exclusiveMode, pairTarget, subagentDecision, isProvide
 import { agentFiles, listingState, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
 import { buildClaudeCodeOptions, claudeConfigDirOf, listingSources } from "../acp/claude-config.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
-import { liveOrchestrators } from "../provider/model.js";
+import { contextWindowListeners, liveOrchestrators } from "../provider/model.js";
 
 import { logger } from "../log.js";
 import { compatibilityWarnings, duplicateWarning } from "./compat.js";
@@ -35,6 +36,8 @@ const providerRegisterInflight = new Map<string, Promise<unknown>>();
  *  cargando a la vez, comparten un solo spawn en vez de lanzar una tormenta de agentes. */
 const discoveryInflight = new Map<string, Promise<DiscoveredAgent>>();
 const listingInflight = new Map<string, Promise<ListedAgent[]>>();
+/** Wait after a learned window before reloading the models (several sessions finish at once). */
+const WINDOWS_RELOAD_MS = 2_000;
 
 /** Single-flight: una sola ejecución por key mientras está en vuelo; al asentarse se libera. */
 function singleFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> {
@@ -234,6 +237,9 @@ export const ACPPlugin = Plugin.define({
   async setup(ctx) {
     const opts = (ctx.options ?? {}) as Record<string, any>;
     const providerId: string = opts.providerId ?? "acp";
+    let windowsTransform: { dispose(): Promise<void> } | undefined;
+    let disposed = false;
+    let stopWindows: (() => void) | undefined;
     const agentOptions = new Map<string, Record<string, any>>();
     // Model ↔ agent pairing (see pairing.ts). Off with `pairModels: false`, and inert
     // until our agents are registered (a manually declared provider has none).
@@ -338,6 +344,41 @@ export const ACPPlugin = Plugin.define({
         }
         await registering;
         dbg(`auto-registered provider '${providerId}' (aisdk:${npmSpec}) — models: ${models.map((m) => m.id).join(", ")}`);
+
+        // The real context window of each model (`contextWindows`, default on): the one Claude Code
+        // used in this account's last finished turn on that model, not models.dev's figure (`haiku`
+        // runs with 1M where models.dev says 200k). OpenCode compacts and shows usage against it.
+        // Applied by a model transform; a newly learned value reloads the models.
+        if (opts.contextWindows !== false && ctx.model?.transform) {
+          const ids = new Set(models.map((m) => String(m.id)));
+          const windowsKey = hash(JSON.stringify({ cd: configDir, b: opts.env?.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL, v: 1 }));
+          let learned = readCacheEntryStale<Record<string, number>>("context-windows.json", windowsKey) ?? {};
+          let windows = effectiveWindows(learned, opts.contextWindows);
+          windowsTransform = await ctx.model.transform((editor) => {
+            for (const [id, size] of Object.entries(windows)) {
+              if (!ids.has(id) || !editor.get(providerId, id)) continue;
+              editor.update(providerId, id, (m) => { m.limit = { ...m.limit, context: size } as any; });
+            }
+          });
+          let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+          const onWindow = (modelId: string, size: number) => {
+            if (disposed || !ids.has(modelId)) return;
+            const r = learnWindow(learned, modelId, size, opts.contextWindows);
+            if (r.learned === learned) return;
+            learned = r.learned;
+            writeCacheEntry("context-windows.json", windowsKey, learned);
+            if (!r.changed) return;
+            windows = effectiveWindows(learned, opts.contextWindows);
+            log.note(`context window of ${providerId}/${modelId}: ${size} tokens (reported by Claude Code)`);
+            clearTimeout(reloadTimer);
+            reloadTimer = setTimeout(() => {
+              if (!disposed) Promise.resolve(ctx.model.reload?.()).catch((e) => dbg(`model reload failed: ${e instanceof Error ? e.message : String(e)}`));
+            }, WINDOWS_RELOAD_MS);
+            reloadTimer.unref?.();
+          };
+          contextWindowListeners().add(onWindow);
+          stopWindows = () => { clearTimeout(reloadTimer); contextWindowListeners().delete(onWindow); };
+        }
 
         // The user's Claude Code agents (`claudeAgents`, default on): the ones the agent lists, read
         // from the same config dir the agent uses. Registered as subagents in every prompt mode.
@@ -800,10 +841,13 @@ export const ACPPlugin = Plugin.define({
     });
 
     return async () => {
+      disposed = true;
       closed.abort();
       await sessionsCommand?.dispose();
       await importCommand?.dispose();
       await restartCommand?.dispose();
+      stopWindows?.();
+      await windowsTransform?.dispose();
       clearTimeout(duplicateCheck);
       for (const timer of pending.values()) clearTimeout(timer);
       pending.clear();
