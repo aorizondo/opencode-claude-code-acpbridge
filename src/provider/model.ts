@@ -472,6 +472,53 @@ function effortOption(res: any): string | undefined {
   return typeof opt?.currentValue === "string" ? opt.currentValue : undefined;
 }
 
+/** What `restart()` stopped. */
+export interface RestartReport {
+  /** An agent process (or transport) was running. */
+  hadProcess: boolean;
+  /** Live conversations closed (each resumes on its next turn). */
+  sessions: number;
+  /** Of those, turns that were running and got failed. */
+  interrupted: number;
+  pid?: number;
+}
+
+/** Every orchestrator in this OpenCode process. Global, not module state: OpenCode loads the
+ *  provider (`aisdk:<spec>`) and the plugin separately, so they may not share module instances,
+ *  and `/restart-acp` (plugin) has to reach the provider's agents. */
+const ORCHESTRATORS = Symbol.for("opencode-claude-code-acpbridge.orchestrators");
+export function liveOrchestrators(): Set<{ restart(): Promise<RestartReport> }> {
+  const g = globalThis as any;
+  return (g[ORCHESTRATORS] ??= new Set());
+}
+
+/** A turn failed by `/restart-acp`: non-retryable (OpenCode >= 2.1 retries anything it can't
+ *  classify), so the user decides when to send it again. */
+export function restartError(): APICallError {
+  return new APICallError({
+    message: "Claude Code: the agent was restarted (/restart-acp) while this turn ran. Send your message again to continue; the Claude Code session is resumed.",
+    url: "acp://claude-code",
+    requestBodyValues: {},
+    statusCode: 409,
+    responseHeaders: { "x-should-retry": "false" },
+    isRetryable: false,
+  });
+}
+
+/** SIGTERM, then SIGKILL if the process is still there after `graceMs`. */
+function stopProcess(child: ChildProcess, graceMs = 3000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+      resolve();
+    }, graceMs);
+    timer.unref?.();
+    child.once("exit", () => { clearTimeout(timer); resolve(); });
+    try { child.kill("SIGTERM"); } catch { clearTimeout(timer); resolve(); }
+  });
+}
+
 /** Total text size of a prompt (diagnostics). */
 function blocksChars(blocks: any[]): number {
   let n = 0;
@@ -513,6 +560,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
 
   constructor(private readonly config: ACPModelConfig) {
     this.modelId = config.modelId ?? "claude-code";
+    liveOrchestrators().add(this);
   }
 
   // ---- LanguageModelV3 ------------------------------------------------------
@@ -2356,6 +2404,46 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.closeTransport = null;
     this.connection = null;
     this.connecting = null;
+  }
+
+  /** `/restart-acp`: stop the agent process and every session it holds, without restarting
+   *  OpenCode. A turn in progress fails at once (non-retryable, so OpenCode doesn't replay it
+   *  against the new process on its own); idle sessions just close. Nothing is lost: each
+   *  conversation's link stays in the registry, so its next turn spawns a fresh agent and
+   *  resumes the same Claude Code session, as after an idle eviction. */
+  async restart(): Promise<RestartReport> {
+    if (this.connecting) await this.connecting.catch(() => { /* failed connect: nothing to close */ });
+    const live = [...this.sessions.values()];
+    let interrupted = 0;
+    for (const t of live) {
+      const controller = t.controller;
+      const busy = !!controller || !!t.inflight || t.pendingTools.size > 0 || t.pendingPermissions.size > 0;
+      if (!busy) continue;
+      interrupted++;
+      this.abortTurn(t, "agent restart");
+      if (controller) {
+        try {
+          controller.enqueue({ type: "error", error: restartError() });
+          controller.close();
+        } catch { /* already closed */ }
+      }
+    }
+    // Sessions closed agent-side first (session/close ends each `claude` child cleanly), then the process.
+    for (const t of live) this.endTurn(t);
+    this.sessions.clear();
+    this.byAcpSession.clear();
+    const agent = this.agent;
+    const hadProcess = !!(this.connection || agent);
+    this.connection = null;
+    this.connecting = null;
+    this.agent = null;
+    this.modelByConfig = false;
+    this.promptQueueing = false;
+    try { this.closeTransport?.(); } catch { /* ignore */ }
+    this.closeTransport = null;
+    if (agent) await stopProcess(agent);
+    note(`agent restarted (${live.length} session(s) closed, ${interrupted} turn(s) interrupted) — the next turn spawns a new one and resumes`);
+    return { hadProcess, sessions: live.length, interrupted, pid: agent?.pid };
   }
 
   // ---- diagnostics ----------------------------------------------------------

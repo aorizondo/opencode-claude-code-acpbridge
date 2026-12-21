@@ -7,6 +7,7 @@ import { loadAnthropicCatalog, buildModelsInfo } from "./catalog.js";
 import { readCacheKeyed, readCacheEntry, readCacheKeyedStale, readCacheEntryStale, writeCache, writeCacheEntry } from "./cache.js";
 import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
+import { renderRestart } from "./restart-command.js";
 import { BRIDGE_NOTICE } from "../provider/history.js";
 import { selectImport, renderImportList, buildTranscript, renderImported, importDescription } from "./session-import.js";
 import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
@@ -15,6 +16,7 @@ import { claudeAgentDefs, exclusiveMode, pairTarget, subagentDecision, isProvide
 import { agentFiles, listingState, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
 import { buildClaudeCodeOptions, claudeConfigDirOf, listingSources } from "../acp/claude-config.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
+import { liveOrchestrators } from "../provider/model.js";
 
 import { logger } from "../log.js";
 import { compatibilityWarnings, duplicateWarning } from "./compat.js";
@@ -767,10 +769,41 @@ export const ACPPlugin = Plugin.define({
       });
     });
 
+    // `/restart-acp`: stop the Claude Code agent process (and its `claude` children) without
+    // restarting OpenCode. Each conversation stays linked, so its next turn spawns a fresh
+    // agent and resumes the same Claude Code session. A turn in progress fails, non-retryable.
+    const restartCommand = await ctx.command?.transform?.((editor) => {
+      editor.add({
+        name: "restart-acp",
+        description: "Restart the Claude Code (ACP) agent without restarting OpenCode. Sessions resume on their next message; a turn in progress is interrupted.",
+        execute: async (input) => {
+          let onAcp = false;
+          try {
+            const cur: any = await ctx.session.get({ sessionID: input.sessionID as any });
+            onAcp = isProviderModel(cur?.model, providerId) || pairing.acpAgents.has(String(cur?.agent ?? ""));
+          } catch { /* unknown: don't wake anything */ }
+          let text: string;
+          try {
+            const reports = await Promise.all([...liveOrchestrators()].map((o) => o.restart()));
+            text = renderRestart(reports);
+          } catch (e) {
+            dbg(`restart-acp failed: ${e instanceof Error ? e.stack || e.message : String(e)}`);
+            text = `${BRIDGE_NOTICE}\nClaude Code agent restart failed: ${e instanceof Error ? e.message : String(e)}`;
+          }
+          // Posted after the restart. A bridge notice is answered by the provider itself, so the
+          // turn that shows it doesn't spawn the new agent: the next real message does.
+          await (ctx.session as any).synthetic({
+            sessionID: input.sessionID, text, description: "Claude Code agent restart (acpbridge)", delivery: "queue", resume: onAcp,
+          });
+        },
+      });
+    });
+
     return async () => {
       closed.abort();
       await sessionsCommand?.dispose();
       await importCommand?.dispose();
+      await restartCommand?.dispose();
       clearTimeout(duplicateCheck);
       for (const timer of pending.values()) clearTimeout(timer);
       pending.clear();

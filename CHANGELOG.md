@@ -8,6 +8,17 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **`/restart-acp`: restart the Claude Code agent without restarting OpenCode.** Stops the
+  `claude-agent-acp` process (SIGTERM, then SIGKILL after 3 s) after closing every live Claude Code
+  session agent-side. Conversations stay linked in the registry, so each one's next message spawns a
+  fresh agent and resumes the same Claude Code session, with no history replay. A turn running at
+  that moment fails at once with a non-retryable error (send it again). Picks up a new
+  `claude-agent-acp`/`claude` binary or a changed environment, and clears a hung agent. The plugin
+  reaches the provider's agents through a process-global registry, since OpenCode may load the two
+  as separate module instances.
+
 ## [0.17.2] — 2026-12-17
 
 ### Fixed
