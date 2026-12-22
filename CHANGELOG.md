@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.18.1] — 2026-12-22
+
 ### Fixed
 
 - **Agents no longer stall after a compaction.** After OpenCode compacts a session, or the bridge
