@@ -65,7 +65,7 @@ class McpClient {
 }
 
 /**
- * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean }} [opts]
+ * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean, newSessionDelayMs?: number, newSessionError?: string }} [opts]
  *  promptQueueing (default true) mirrors claude-agent-acp 0.31: a prompt sent while
  *  another is running resolves the running one with `end_turn` and takes over.
  *  lazyTools (default false): on `tools/list_changed` the agent does not re-fetch the list;
@@ -110,6 +110,9 @@ export function createFakeAgent(opts = {}) {
       };
     },
     async newSession(params) {
+      // newSessionDelayMs / newSessionError: a slow or failing session/new (setup races, errors).
+      if (opts.newSessionDelayMs) await new Promise((r) => setTimeout(r, opts.newSessionDelayMs));
+      if (opts.newSessionError) throw new RequestError(-32603, opts.newSessionError);
       const s = await openSession(`s${++seq}`, params, "newSession");
       return {
         sessionId: s.id,

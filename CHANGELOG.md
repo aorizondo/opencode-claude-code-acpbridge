@@ -43,6 +43,26 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ### Fixed
 
+- **A dead agent process no longer hangs OpenCode.** When `claude-agent-acp` died mid-turn the ACP SDK
+  never settled its pending requests: the turn waited forever, and every later turn wrote to the dead
+  process. The bridge now watches the process and its stream: live turns fail at once (OpenCode retries,
+  which starts a new agent that resumes the Claude Code session) and the dead connection is dropped.
+- **Readable errors.** Errors the agent returns as JSON-RPC objects reached OpenCode, and the log, as
+  `[object Object]` ("onStart error: [object Object]"); they are now Errors with the agent's message.
+- **`/restart-acp` covers every turn.** A turn still opening its session fails with the restart error
+  instead of hanging; a turn waiting on OpenCode's tools fails when their results come back instead of
+  continuing an unfinished tool loop in a new session; the old sessions' `session/close` is awaited
+  (1.5 s at most) before the process is stopped; and a turn that arrives meanwhile starts the new agent
+  without being affected by the old one.
+- **A cancelled turn stays cancelled.** Cancelling while the session was still opening (or while a long
+  history was being primed) still sent the prompt, so Claude ran a turn nobody read. Text the agent was
+  still streaming for a cancelled turn could open a block the next turn never closed.
+- **Smaller fixes in the turn lifecycle.** A failed session setup no longer leaks its tool-host listener;
+  a tool-less side call (title, summary) no longer replaces the conversation's registry link; resuming a
+  session that was just dropped waits for its close; a late end of a turn no longer cancels or closes the
+  same Claude Code session resumed by a newer one; a failure inside the prompt handlers still ends the
+  stream; calls batched for a failed step are released; a model switch no longer reports the previous
+  model's context window.
 - **Models announce their real context window.** The window came from models.dev, which doesn't
   know the account: `acp/haiku` was announced with 200k while Claude Code runs it with 1M, so
   OpenCode's usage meter and compaction were off. The window Claude Code reports at the end of each
