@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-21
+
 ### Added
 
 - **`/restart-acp`: restart the Claude Code agent without restarting OpenCode.** Stops the
