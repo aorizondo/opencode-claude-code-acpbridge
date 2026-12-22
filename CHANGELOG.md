@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.18.2] — 2026-12-22
+
 ### Fixed
 
 - **Usage limits recognised by their real wording.** "You've hit your session limit · resets …" was not
