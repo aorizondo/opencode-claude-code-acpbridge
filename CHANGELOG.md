@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-22
+
 ### Changed
 
 - **Claude Code's auto memory is off by default** (`claudeCode.autoMemory`, default `false`).
