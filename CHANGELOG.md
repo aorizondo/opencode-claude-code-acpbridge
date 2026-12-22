@@ -63,6 +63,33 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
   same Claude Code session resumed by a newer one; a failure inside the prompt handlers still ends the
   stream; calls batched for a failed step are released; a model switch no longer reports the previous
   model's context window.
+- **Session titles.** The title hook read OpenCode's title prompt as if it were the user's message and
+  dropped the `<message>` block that holds the user's words, so sessions were titled "Here is the first
+  message of the conversation:". The title now comes from that block, and a retitle of a longer
+  conversation uses its latest user request.
+- **Several projects in one OpenCode.** OpenCode V2 loads one plugin instance per location, and some
+  state was shared between them:
+  - a second project loading while the first registered the provider skipped its own registration;
+  - the Claude Code agents imported for one project could remove or overwrite another project's agent
+    of the same id;
+  - discovery and the project's `.claude/agents` used the server's working directory instead of the
+    project's.
+- **Shared files under `~/.acp-model-provider`.** `sessions.json`, `always.json` and the caches are
+  updated under a lock and written atomically, so two OpenCode processes no longer drop each other's
+  links or rules, and a truncated cache file is rewritten instead of blocking every later write.
+  Learned context windows are merged with what other processes learned, and a model is only reloaded
+  when its announced window really changes.
+- **Plugin robustness.**
+  - The models.dev fetch at start has a 5 s timeout (and falls back to the last catalogue).
+  - The discovery cache key includes the gateway URL and the plugin's `env`.
+  - One failing event no longer stops the pairing/revert watcher.
+  - Every hook is released on unload even when one fails.
+  - `/restart-acp` reports agents that could not be stopped.
+  - `/session-import-acp` waits until the agent has streamed the whole session, and works in `preset`
+    with a custom `agents` record.
+  - Ephemeral agents (discovery, import) close their session before being stopped.
+  - Model ids that merely contain "1m" are no longer taken for 1M variants.
+  - Memory access no longer treats `<configDir>/projects/../memory` as a project's memory.
 - **Models announce their real context window.** The window came from models.dev, which doesn't
   know the account: `acp/haiku` was announced with 200k while Claude Code runs it with 1M, so
   OpenCode's usage meter and compaction were off. The window Claude Code reports at the end of each

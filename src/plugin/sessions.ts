@@ -3,9 +3,10 @@
 // synced: when OpenCode resumes a session (new process), the provider can call
 // `resumeSession(acpSessionId)` instead of replaying the whole history → saves
 // tokens. The OpenCode id is only a KEY here; the agent id is what gets resumed.
-import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, statSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { atomicWrite, withFileLock } from "./file-store.js";
 
 const DIR = join(homedir(), ".acp-model-provider");
 const FILE = join(DIR, "sessions.json");
@@ -85,11 +86,11 @@ function signature(): string {
   return `${st.mtimeMs}:${st.size}`;
 }
 
-function readAll(): Record<string, SessionLink> {
+function readAll(fresh = false): Record<string, SessionLink> {
   try {
     if (!existsSync(FILE)) return {};
     const sig = signature();
-    if (cache && cache.sig === sig) return { ...cache.data };
+    if (!fresh && cache && cache.sig === sig) return { ...cache.data };
     const data = JSON.parse(readFileSync(FILE, "utf8")) as Record<string, SessionLink>;
     cache = { sig, data };
     return { ...data };
@@ -108,12 +109,19 @@ function prune(all: Record<string, SessionLink>): Record<string, SessionLink> {
 /** Escritura atómica (tmp + rename en el mismo filesystem): el fichero nunca
  *  queda truncado a medias aunque varios procesos OpenCode escriban a la vez. */
 function atomicWriteJson(data: Record<string, SessionLink>): void {
-  mkdirSync(DIR, { recursive: true });
-  const tmp = `${FILE}.${process.pid}.${Date.now()}.tmp`;
   const pruned = prune(data);
-  writeFileSync(tmp, JSON.stringify(pruned));
-  renameSync(tmp, FILE);
+  atomicWrite(FILE, JSON.stringify(pruned));
   try { cache = { sig: signature(), data: pruned }; } catch { cache = null; }
+}
+
+/** Read-modify-write of the registry under its lock, from what is on disk NOW (not the cache):
+ *  another OpenCode process may have written a link since, and must not lose it. */
+function update(fn: (all: Record<string, SessionLink>) => boolean | void): void {
+  withFileLock(FILE, () => {
+    const all = readAll(true);
+    if (fn(all) === false) return;
+    atomicWriteJson(all);
+  });
 }
 
 /** Every link, most recently used first. */
@@ -139,8 +147,7 @@ export function setLink(
   history?: { sentHash?: string; checkpoints?: SessionLink["checkpoints"]; sysHash?: string },
 ): void {
   try {
-    mkdirSync(DIR, { recursive: true });
-    const all = readAll();
+    update((all) => {
     // Preserve `lastUsage` from any prior entry: it's updated on a separate
     // event (end-of-turn) and would otherwise be clobbered by every setLink.
     const prev = all[ocSession];
@@ -161,7 +168,7 @@ export function setLink(
       : prev?.previous ?? [];
     const kept = [...new Set(previous)].filter((id) => id && id !== acpSessionId).slice(0, MAX_PREVIOUS);
     if (kept.length) all[ocSession].previous = kept;
-    atomicWriteJson(all);
+    });
   } catch {
     /* best-effort: a missing registry just means resume won't kick in */
   }
@@ -170,10 +177,9 @@ export function setLink(
 /** Link a freshly imported agent session (see `SessionLink.imported`). */
 export function setImportedLink(ocSession: string, acpSessionId: string, cwd: string): void {
   try {
-    mkdirSync(DIR, { recursive: true });
-    const all = readAll();
-    all[ocSession] = { acpSessionId, sentHistoryLen: 0, ts: Date.now(), cwd, imported: true };
-    atomicWriteJson(all);
+    update((all) => {
+      all[ocSession] = { acpSessionId, sentHistoryLen: 0, ts: Date.now(), cwd, imported: true };
+    });
   } catch {
     /* best-effort, same policy as setLink */
   }
@@ -185,11 +191,13 @@ export function setImportedLink(ocSession: string, acpSessionId: string, cwd: st
  *  makes the next turn start a clean agent session from the truncated history. */
 export function clearLink(ocSession: string): boolean {
   try {
-    const all = readAll();
-    if (!all[ocSession]) return false;
-    delete all[ocSession];
-    atomicWriteJson(all);
-    return true;
+    let removed = false;
+    update((all) => {
+      if (!all[ocSession]) return false;
+      delete all[ocSession];
+      removed = true;
+    });
+    return removed;
   } catch {
     return false;
   }
@@ -199,12 +207,11 @@ export function clearLink(ocSession: string): boolean {
  *  isn't registered yet (setLink runs first at session create/reuse time). */
 export function updateUsage(ocSession: string, lastUsage: AcpUsageSnapshot): void {
   try {
-    mkdirSync(DIR, { recursive: true });
-    const all = readAll();
-    const entry = all[ocSession];
-    if (!entry) return;
-    all[ocSession] = { ...entry, lastUsage, ts: Date.now() };
-    atomicWriteJson(all);
+    update((all) => {
+      const entry = all[ocSession];
+      if (!entry) return false;
+      all[ocSession] = { ...entry, lastUsage, ts: Date.now() };
+    });
   } catch {
     /* best-effort, same policy as setLink */
   }

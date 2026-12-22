@@ -12,9 +12,10 @@
 // rules whose `action` is the wildcard are IGNORED. V2's defaults start with
 // `*: allow`, which would silently auto-approve every native Claude tool; the V1
 // behaviour (and the safe one for a bridged agent) is to ask.
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { atomicWrite, withFileLock } from "./file-store.js";
 
 const DIR = join(homedir(), ".acp-model-provider");
 const FILE = join(DIR, "always.json");
@@ -66,10 +67,7 @@ function readAlwaysDisk(): Record<string, BridgeRule[]> {
 
 /** Escritura atómica (tmp + rename en el mismo filesystem): nunca deja FILE a medias. */
 function atomicWriteJson(data: unknown): void {
-  mkdirSync(DIR, { recursive: true });
-  const tmp = `${FILE}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data));
-  renameSync(tmp, FILE);
+  atomicWrite(FILE, JSON.stringify(data));
 }
 
 /** Publish an agent's rules for one scope (replaces the previous snapshot for that agent there). */
@@ -91,18 +89,18 @@ export function isCompoundCommand(cmd: string): boolean {
 /** Persist an "always allow" decision for one (agent, tool, target). Idempotent. */
 export function addAlwaysRule(agentID: string, action: string, resource: string): void {
   try {
-    // Merge-on-read: se relee el fichero en cada escritura para no perder las
-    // reglas que otro proceso OpenCode haya guardado tras cargar la caché.
-    const all = readAlwaysDisk();
-    const list = (all[agentID] ??= []);
-    if (list.some((r) => r.action === action && r.resource === resource)) {
+    // Merge-on-read under the file's lock: re-read on every write so the rules another
+    // OpenCode process saved since the cache was loaded are kept.
+    withFileLock(FILE, () => {
+      const all = readAlwaysDisk();
+      const list = (all[agentID] ??= []);
+      if (!list.some((r) => r.action === action && r.resource === resource)) {
+        list.push({ action, resource, effect: "allow" });
+        atomicWriteJson(all);
+      }
       always = all;
-      return;
-    }
-    list.push({ action, resource, effect: "allow" });
-    atomicWriteJson(all);
-    always = all;
-    alwaysStamp = fileStamp();
+      alwaysStamp = fileStamp();
+    });
   } catch {
     /* best-effort: a lost rule only means asking one more time next run */
   }

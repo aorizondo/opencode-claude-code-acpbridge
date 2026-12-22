@@ -67,7 +67,7 @@ test("discovery: an expired cache still registers the last known models when dis
   const command = process.execPath;
   const args = [fail];
   const claudeExecutable = "/bin/true";
-  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claudeExecutable, v: 3 }));
+  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claudeExecutable, v: 3, b: process.env.ANTHROPIC_BASE_URL }));
   const cacheDir = join(homedir(), ".acp-model-provider");
   mkdirSync(cacheDir, { recursive: true });
   writeFileSync(join(cacheDir, "discovery.json"), JSON.stringify({
@@ -132,7 +132,7 @@ test("context windows: a reported window is cached, applied by the model transfo
   const command = process.execPath;
   const args = [join(root, "unused.mjs")];
   const claude = "/bin/true";
-  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claude, v: 3 }));
+  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claude, v: 3, b: process.env.ANTHROPIC_BASE_URL }));
   const cacheDir = join(homedir(), ".acp-model-provider");
   mkdirSync(cacheDir, { recursive: true });
   writeFileSync(join(cacheDir, "discovery.json"), JSON.stringify({

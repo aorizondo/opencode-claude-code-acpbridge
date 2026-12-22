@@ -19,16 +19,3 @@ export function effectiveWindows(learned: Record<string, number> | null | undefi
   }
   return out;
 }
-
-/** The learned windows plus a report: whether `size` for `modelId` changes what is announced. */
-export function learnWindow(
-  learned: Record<string, number>,
-  modelId: string,
-  size: number,
-  overrides: unknown,
-): { learned: Record<string, number>; changed: boolean } {
-  if (!(size > 0) || learned[modelId] === size) return { learned, changed: false };
-  const next = { ...learned, [modelId]: size };
-  const overridden = !!overrides && typeof overrides === "object" && typeof (overrides as any)[modelId] === "number";
-  return { learned: next, changed: !overridden };
-}

@@ -23,7 +23,8 @@ export function insideMemory(resource: string, root: string): boolean {
   const r = slash(resource);
   if (!r.startsWith(prefix)) return false;
   const [slug, dir, ...rest] = r.slice(prefix.length).split("/");
-  return !!slug && dir === "memory" && !rest.some((part) => part === "..");
+  // `..`/`.` as the slug would leave `projects/` (`<root>/projects/../memory` is `<root>/memory`).
+  return !!slug && slug !== ".." && slug !== "." && dir === "memory" && !rest.some((part) => part === "..");
 }
 
 export interface MemoryEvaluation {

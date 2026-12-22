@@ -4,11 +4,11 @@ import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { discoverAgent, type DiscoveredAgent } from "./discover.js";
 import { loadAnthropicCatalog, buildModelsInfo } from "./catalog.js";
-import { readCacheKeyed, readCacheEntry, readCacheKeyedStale, readCacheEntryStale, writeCache, writeCacheEntry } from "./cache.js";
+import { readCacheKeyed, readCacheEntry, readCacheKeyedStale, readCacheEntryStale, writeCache, writeCacheEntry, updateCacheEntry } from "./cache.js";
 import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
 import { renderRestart } from "./restart-command.js";
-import { effectiveWindows, learnWindow } from "./context-windows.js";
+import { effectiveWindows } from "./context-windows.js";
 import { BRIDGE_NOTICE } from "../provider/history.js";
 import { selectImport, renderImportList, buildTranscript, renderImported, importDescription } from "./session-import.js";
 import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
@@ -109,7 +109,7 @@ function ownVersion(here: string): string | undefined {
 
 /** Strip plugin-only keys; the rest are the provider/agent options passed to the factory. */
 function providerOptions(opts: Record<string, any>): Record<string, any> {
-  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, stripEnvironment: _se, claudeAgents: _ca, ...rest } = opts;
+  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, stripEnvironment: _se, claudeAgents: _ca, contextWindows: _cw, titleFromModel: _tm, ...rest } = opts;
   return rest;
 }
 
@@ -169,8 +169,9 @@ function bridgeRules(item: any): void {
 /** Agent ids of the exclusive mode of earlier versions (one per session mode). */
 const RETIRED_AGENT = /^claude-(default|acceptedits|auto|dontask|bypasspermissions)$/;
 
-/** Custom agents this plugin created (by id), so a reload updates them instead of finding them "taken". */
-const ownAgents = new Set<string>();
+/** Custom agents this plugin created (by id), per OpenCode location: a reload of the same location
+ *  updates them instead of finding them "taken", and another project's agents are never touched. */
+const ownAgentsByLocation = new Map<string, Set<string>>();
 /** The explicit `agents` record's `options.mode` note is logged once per process. */
 let modeIgnoredNoted = false;
 
@@ -212,11 +213,28 @@ function hasQuestionTool(item: any): boolean {
 
 /** A session title from the first user message: first meaningful line, quotes and
  *  markup stripped, cut on a word boundary. */
+/** The user's text inside OpenCode's title prompt (core session/title.ts): the first message in
+ *  `<message>…</message>`, or — when a longer conversation is retitled — `<conversation>…</conversation>`
+ *  with "User: …" turns, of which the latest one (a title should differ from the current one).
+ *  Text without that framing is returned as it is. */
+export function titleSource(text: string): string {
+  const conv = text.match(/<conversation>\n?([\s\S]*?)\n?<\/conversation>/);
+  if (conv) {
+    const body = conv[1];
+    const users = [...body.matchAll(/(?:^|\n\n)User: ([\s\S]*?)(?=\n\n(?:User|Assistant): |$)/g)].map((m) => m[1]);
+    if (users.length) return users[users.length - 1];
+    const original = body.match(/Original request:\n([\s\S]*?)(?:\n\nRecent conversation:|$)/);
+    return original ? original[1] : body;
+  }
+  const msg = text.match(/<message>\n?([\s\S]*?)\n?<\/message>/);
+  return msg ? msg[1] : text;
+}
+
 export function titleFrom(messages: readonly any[]): string | undefined {
   const first = messages.find((m) => m?.role === "user");
   if (!first) return undefined;
   const parts = typeof first.content === "string" ? [first.content] : (first.content ?? []).filter((p: any) => p?.type === "text").map((p: any) => p.text);
-  const line = String(parts.join("\n"))
+  const line = titleSource(String(parts.join("\n")))
     .replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, " ")
     .split("\n")
     .map((l) => l.replace(/^["'`\s#>*-]+|["'`\s]+$/g, "").trim())
@@ -242,6 +260,9 @@ export const ACPPlugin = Plugin.define({
     // publishes: two projects may configure the same agent id differently.
     const locationDir: string | undefined = (ctx as any).location?.directory ? String((ctx as any).location.directory) : undefined;
     const rulesScope = locationDir;
+    const locationKey = locationDir ?? "";
+    let ownAgents = ownAgentsByLocation.get(locationKey);
+    if (!ownAgents) ownAgentsByLocation.set(locationKey, (ownAgents = new Set<string>()));
     let windowsTransform: { dispose(): Promise<void> } | undefined;
     let disposed = false;
     let stopWindows: (() => void) | undefined;
@@ -277,7 +298,12 @@ export const ACPPlugin = Plugin.define({
         const cwd = opts.cwd ?? locationDir ?? process.cwd();
         const configDir = claudeConfigDirOf(claudeCtrl, opts.env);
         const sources = listingSources(claudeCtrl);
-        const modelKey = hash(JSON.stringify({ c: command, a: opts.args, cd: configDir, ce: claudeExecutable, v: 3 }));
+        // Which models the agent offers depends on the backend too (a gateway's base URL, the plugin's env).
+        const modelKey = hash(JSON.stringify({
+          c: command, a: opts.args, cd: configDir, ce: claudeExecutable, v: 3,
+          b: opts.env?.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL,
+          e: isPlainObject(opts.env) && Object.keys(opts.env).length ? opts.env : undefined,
+        }));
         const listing = listCustomAgents ? listingState(configDir, cwd, sources) : undefined;
         const listingKey = listing ? hash(JSON.stringify({ c: command, a: opts.args, ce: claudeExecutable, s: listing.stamp, v: 3 })) : undefined;
         let discovered = readCacheKeyed<DiscoveredAgent>("discovery.json", DISCOVERY_TTL, modelKey);
@@ -321,7 +347,10 @@ export const ACPPlugin = Plugin.define({
         // packages through `aisdk:<spec>`): the plugin registers it directly.
         // Guard contra reloads paralelos: el check `get` + `add` no es atómico,
         // así que se memoiza la promesa en vuelo por providerId y se reutiliza.
-        let registering = providerRegisterInflight.get(providerId);
+        // Per location: each one has its own provider registry, and a second project loading while the
+        // first registers must still register its own.
+        const inflightKey = `${providerId}\0${locationKey}`;
+        let registering = providerRegisterInflight.get(inflightKey);
         if (!registering) {
           const fresh = ctx.provider.transform((editor) => {
             if (editor.get(providerId)) {
@@ -339,11 +368,11 @@ export const ACPPlugin = Plugin.define({
               models,
             });
           });
-          providerRegisterInflight.set(providerId, fresh);
+          providerRegisterInflight.set(inflightKey, fresh);
           // Solo se memoiza mientras está en vuelo: al asentarse se libera para
           // que la próxima recarga (secuencial) use su propio `ctx`.
           const done = () => {
-            if (providerRegisterInflight.get(providerId) === fresh) providerRegisterInflight.delete(providerId);
+            if (providerRegisterInflight.get(inflightKey) === fresh) providerRegisterInflight.delete(inflightKey);
           };
           fresh.then(done, done);
           registering = fresh;
@@ -366,15 +395,20 @@ export const ACPPlugin = Plugin.define({
               editor.update(providerId, id, (m) => { m.limit = { ...m.limit, context: size } as any; });
             }
           });
+          // The figure each model was registered with: a learned window equal to it needs no reload.
+          const registered = new Map(models.map((m) => [String(m.id), Number((m as any).limit?.context) || 0]));
           let reloadTimer: ReturnType<typeof setTimeout> | undefined;
           const onWindow = (modelId: string, size: number) => {
-            if (disposed || !ids.has(modelId)) return;
-            const r = learnWindow(learned, modelId, size, opts.contextWindows);
-            if (r.learned === learned) return;
-            learned = r.learned;
-            writeCacheEntry("context-windows.json", windowsKey, learned);
-            if (!r.changed) return;
-            windows = effectiveWindows(learned, opts.contextWindows);
+            if (disposed || !ids.has(modelId) || !(size > 0)) return;
+            // Merged into what is on disk now: every OpenCode process (and plugin instance) learns too,
+            // and a stale in-memory copy must not overwrite what the others wrote.
+            if (learned[modelId] !== size) {
+              learned = updateCacheEntry<Record<string, number>>("context-windows.json", windowsKey, (prev) => ({ ...(prev ?? {}), [modelId]: size }));
+            }
+            const next = effectiveWindows(learned, opts.contextWindows);
+            const before = windows[modelId] ?? registered.get(modelId);
+            windows = next;
+            if (next[modelId] === before) return;
             log.note(`context window of ${providerId}/${modelId}: ${size} tokens (reported by Claude Code)`);
             clearTimeout(reloadTimer);
             reloadTimer = setTimeout(() => {
@@ -618,6 +652,7 @@ export const ACPPlugin = Plugin.define({
     const pending = new Map<string, NodeJS.Timeout>();
     const remember = (sessionID: string, model: any) => {
       if (model?.providerID && !isProviderModel(model, providerId))
+        if (lastOther.size > 500 && !lastOther.has(sessionID)) lastOther.delete(lastOther.keys().next().value!);
         lastOther.set(sessionID, { providerID: String(model.providerID), id: String(model.id), ...(model.variant ? { variant: String(model.variant) } : {}) });
     };
     const defaultModel = async (): Promise<ModelRef | undefined> => {
@@ -658,6 +693,7 @@ export const ACPPlugin = Plugin.define({
     const events = (async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: closed.signal })) {
+          try {
           const data = (event as { data?: Record<string, any> }).data;
           const sessionID: string | undefined = data?.sessionID;
           if (!sessionID) continue;
@@ -678,9 +714,13 @@ export const ACPPlugin = Plugin.define({
           } else if (clearLink(sessionID)) {
             dbg(`session ${sessionID} rewound — link dropped, next turn starts fresh`);
           }
+          } catch (e) {
+            // One bad event must not end the watcher (pairing and revert handling would stop for good).
+            dbg(`event ${event.type}: ${e instanceof Error ? e.message : String(e)}`);
+          }
         }
-      } catch {
-        /* aborted on cleanup */
+      } catch (e) {
+        if (!closed.signal.aborted) log.note(`event watcher stopped: ${e instanceof Error ? e.message : String(e)}`);
       }
     })();
 
@@ -790,7 +830,10 @@ export const ACPPlugin = Plugin.define({
             }
             const row = pick.row;
             const updates = await replayAgentSession(agentOpts, row.sessionId, row.cwd);
-            const agent = exclusive ? ["claude", "claude-plan"].find((a) => pairing.acpAgents.has(a)) : undefined;
+            // Exclusive: a Claude Code agent (ours, or the first of a user `agents` record that replaced them).
+            const agent = exclusive
+              ? ["claude", "claude-plan"].find((a) => pairing.acpAgents.has(a)) ?? [...pairing.acpAgents][0]
+              : undefined;
             const created: any = await (ctx.session as any).create({
               title: row.title || `Claude Code ${row.sessionId.slice(0, 8)}`,
               ...(agent ? { agent } : {}),
@@ -799,7 +842,7 @@ export const ACPPlugin = Plugin.define({
             const ocSession = String(created?.id);
             // Outside preset no agent is set: the session goes on the provider's model, so the first turn
             // resumes the Claude Code session (`resume`) like the exclusive agents do.
-            if (!exclusive) await ctx.session.switchModel({ sessionID: ocSession as any, model: Model.Ref.parse(`${providerId}/${opts.agentModel ?? "default"}`) });
+            if (!agent) await ctx.session.switchModel({ sessionID: ocSession as any, model: Model.Ref.parse(`${providerId}/${opts.agentModel ?? "default"}`) });
             // The agent session already holds everything: the first turn resumes it (`imported`), and the
             // transcript is a bridge notice, so it is for other models only and never reaches Claude.
             // `resume` makes the new Claude Code session's own turn take it from the inbox, answered by
@@ -832,8 +875,11 @@ export const ACPPlugin = Plugin.define({
           } catch { /* unknown: don't wake anything */ }
           let text: string;
           try {
-            const reports = await Promise.all([...liveOrchestrators()].map((o) => o.restart()));
-            text = renderRestart(reports);
+            // Every Claude Code agent of this OpenCode process; one that fails to stop doesn't hide the rest.
+            const settled = await Promise.allSettled([...liveOrchestrators()].map((o) => o.restart()));
+            const reports = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+            const failed = settled.flatMap((r) => (r.status === "rejected" ? [r.reason instanceof Error ? r.reason.message : String(r.reason)] : []));
+            text = renderRestart(reports, failed);
           } catch (e) {
             dbg(`restart-acp failed: ${e instanceof Error ? e.stack || e.message : String(e)}`);
             text = `${BRIDGE_NOTICE}\nClaude Code agent restart failed: ${e instanceof Error ? e.message : String(e)}`;
@@ -850,23 +896,17 @@ export const ACPPlugin = Plugin.define({
     return async () => {
       disposed = true;
       closed.abort();
-      await sessionsCommand?.dispose();
-      await importCommand?.dispose();
-      await restartCommand?.dispose();
       stopWindows?.();
-      await windowsTransform?.dispose();
       clearTimeout(duplicateCheck);
       for (const timer of pending.values()) clearTimeout(timer);
       pending.clear();
-      await subagent.dispose();
-      await envContext.dispose();
-      await envCompaction.dispose();
-      await envGenerate.dispose();
-      await context.dispose();
-      await compaction.dispose();
-      await generate.dispose();
-      await title.dispose();
-      await memory?.dispose();
+      // Every registration is released, even when one of them fails to.
+      const released = await Promise.allSettled([
+        sessionsCommand?.dispose(), importCommand?.dispose(), restartCommand?.dispose(), windowsTransform?.dispose(),
+        subagent.dispose(), envContext.dispose(), envCompaction.dispose(), envGenerate.dispose(),
+        context.dispose(), compaction.dispose(), generate.dispose(), title.dispose(), memory?.dispose(),
+      ]);
+      for (const r of released) if (r.status === "rejected") dbg(`dispose failed: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
       await events;
     };
   },

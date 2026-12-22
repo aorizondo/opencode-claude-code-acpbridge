@@ -5,7 +5,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { Writable, Readable } from "node:stream";
 import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { agentEnv, buildClaudeCodeOptions } from "../acp/claude-config.js";
-import type { DiscoverOptions } from "./discover.js";
+import { closeQuietly, type DiscoverOptions } from "./discover.js";
 import type { AgentSessionRow, ReplayUpdate } from "./session-import.js";
 
 const MAX_PAGES = 40;
@@ -81,8 +81,15 @@ export async function replayAgentSession(opts: DiscoverOptions, sessionId: strin
       mcpServers: [],
       _meta: { claudeCode: { options: buildClaudeCodeOptions(opts.claudeCode ?? {}) } },
     });
-    // The history arrives as notifications; give the stream a moment to drain after the reply.
-    await new Promise((r) => setTimeout(r, 300));
+    // The history arrives as notifications: wait until they stop coming (a long transcript or a
+    // slow machine kept streaming past a fixed 300 ms, and the import came out truncated).
+    let seen = -1;
+    for (let i = 0; i < 40 && updates.length !== seen; i++) {
+      seen = updates.length;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    // Close it before the agent is killed, so the `claude` process it loaded ends with it.
+    await closeQuietly(c, sessionId);
     return updates.slice();
   });
 }

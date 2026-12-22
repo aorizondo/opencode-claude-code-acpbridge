@@ -123,7 +123,8 @@ export function buildTranscript(updates: ReplayUpdate[], meta: { sessionId: stri
   let cut = false;
   if (body.length > MAX_TRANSCRIPT_CHARS) {
     body = body.slice(body.length - MAX_TRANSCRIPT_CHARS);
-    body = body.slice(body.indexOf("\n\n") + 2); // do not start mid-entry
+    const entry = body.indexOf("\n\n");
+    if (entry >= 0) body = body.slice(entry + 2); // do not start mid-entry
     cut = true;
   }
   const head = [

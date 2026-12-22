@@ -1,8 +1,9 @@
 // Tiny TTL cache under ~/.acp-model-provider/ for agent discovery and the
 // models.dev catalog, so we don't spawn the agent / hit the network every boot.
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { atomicWrite, withFileLock } from "./file-store.js";
 
 const DIR = join(homedir(), ".acp-model-provider");
 
@@ -38,8 +39,7 @@ export function readCacheKeyedStale<T>(name: string, key: string): T | null {
 
 export function writeCache(name: string, data: unknown, key?: string): void {
   try {
-    mkdirSync(DIR, { recursive: true });
-    writeFileSync(join(DIR, name), JSON.stringify({ ts: Date.now(), key, data }));
+    atomicWrite(join(DIR, name), JSON.stringify({ ts: Date.now(), key, data }));
   } catch {
     /* ignore */
   }
@@ -70,17 +70,41 @@ export function readCacheEntryStale<T>(name: string, key: string): T | null {
 }
 
 export function writeCacheEntry<T>(name: string, key: string, data: T, max = 50): void {
+  updateCacheEntry<T>(name, key, () => data, max);
+}
+
+/** Entries on disk; an unreadable (truncated, corrupt) file counts as empty, so it is rewritten
+ *  instead of blocking every later write. */
+function readEntries<T>(file: string): Record<string, CacheEntry<T>> {
   try {
-    const file = join(DIR, name);
-    const entries = existsSync(file)
-      ? ((JSON.parse(readFileSync(file, "utf8")) as { entries?: Record<string, CacheEntry<T>> }).entries ?? {})
-      : {};
-    delete entries[key];
-    entries[key] = { ts: Date.now(), data };
-    const kept = Object.entries(entries).sort((a, b) => b[1].ts - a[1].ts).slice(0, max);
-    mkdirSync(DIR, { recursive: true });
-    writeFileSync(file, JSON.stringify({ entries: Object.fromEntries(kept) }));
+    if (!existsSync(file)) return {};
+    const entries = (JSON.parse(readFileSync(file, "utf8")) as { entries?: Record<string, CacheEntry<T>> }).entries;
+    return entries && typeof entries === "object" ? entries : {};
   } catch {
-    /* ignore */
+    return {};
   }
+}
+
+/** Read-modify-write of one entry under the file's lock (several OpenCode processes share these
+ *  files): `fn` gets what is stored now. Returns what was written (or what `fn` produced, if the
+ *  write failed). */
+export function updateCacheEntry<T>(name: string, key: string, fn: (prev: T | null) => T, max = 50): T {
+  const file = join(DIR, name);
+  let next!: T;
+  let computed = false;
+  try {
+    withFileLock(file, () => {
+      const entries = readEntries<T>(file);
+      const prev = Object.prototype.hasOwnProperty.call(entries, key) ? entries[key]?.data ?? null : null;
+      next = fn(prev);
+      computed = true;
+      delete entries[key];
+      entries[key] = { ts: Date.now(), data: next };
+      const kept = Object.entries(entries).sort((a, b) => b[1].ts - a[1].ts).slice(0, max);
+      atomicWrite(file, JSON.stringify({ entries: Object.fromEntries(kept) }));
+    });
+  } catch {
+    /* best effort: a cache that can't be written is only re-computed */
+  }
+  return computed ? next : fn(null);
 }

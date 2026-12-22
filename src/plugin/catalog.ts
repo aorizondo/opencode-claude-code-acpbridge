@@ -16,6 +16,7 @@ const MODELS_DEV_URL = process.env.OPENCODE_MODELS_URL
   : "https://models.dev/api.json";
 const OPENCODE_CACHE = join(homedir(), ".cache", "opencode", "models.json");
 const TTL = 24 * 60 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 5_000;
 
 const DEBUG = !!process.env.ACP_DEBUG;
 const dbg = (m: string) => { if (DEBUG) process.stderr.write(`[acp-catalog] ${m}\n`); };
@@ -48,15 +49,19 @@ export async function loadAnthropicCatalog(): Promise<Record<string, CatalogMode
   if (cached && Object.keys(cached).length) { dbg("metadata from own cache"); return cached; }
 
   try {
-    const res = await fetch(MODELS_DEV_URL);
+    // Bounded: this runs inside the plugin's setup, and a network that drops packets would hold
+    // OpenCode's start (and the provider's registration) until the OS gives up on the connection.
+    const res = await fetch(MODELS_DEV_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const all: any = await res.json();
     const anth: Record<string, CatalogModel> = all?.anthropic?.models ?? {};
-    writeCache("models-dev.json", anth);
+    if (Object.keys(anth).length) writeCache("models-dev.json", anth);
     dbg(`metadata fetched from models.dev (${Object.keys(anth).length} models)`);
     return anth;
   } catch (e) {
     dbg(`models.dev unavailable: ${e instanceof Error ? e.message : String(e)}`);
-    return {};
+    // The last catalogue we had, however old, beats none (costs and limits stay filled in).
+    return readCache<Record<string, CatalogModel>>("models-dev.json", Infinity) ?? {};
   }
 }
 
@@ -92,7 +97,8 @@ export function buildModels(
   const out: Record<string, any> = {};
   for (const am of agentModels) {
     const cat = matchCatalog(am.id, catalog);
-    const is1m = /\[1m\]|1m/i.test(am.id);
+    // `sonnet[1m]`-style variants (or a `-1m` id segment), not any id that merely contains "1m".
+    const is1m = /\[1m\]|(?:^|[-_])1m(?:$|[-_])/i.test(am.id);
     const reasoning = cat?.reasoning ?? true;
     const variants: Record<string, { effort: string }> = {};
     if (reasoning) for (const e of EFFORTS) variants[e] = { effort: e };

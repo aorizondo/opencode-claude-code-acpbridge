@@ -51,6 +51,20 @@ export function discoveryOptions(ctrl: ClaudeCodeControl, listCustomAgents: bool
 const DEBUG = !!process.env.ACP_DEBUG;
 const dbg = (m: string) => { if (DEBUG) process.stderr.write(`[acp-discover] ${m}\n`); };
 
+/** `session/close` (claude-agent-acp's extension), bounded and silent: the caller is tearing down. */
+export async function closeQuietly(connection: any, sessionId: unknown, ms = 1000): Promise<void> {
+  if (typeof sessionId !== "string" || !sessionId) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.resolve(connection.extMethod?.("session/close", { sessionId })).catch(() => {}),
+      new Promise<void>((r) => { timer = setTimeout(r, ms); timer.unref?.(); }),
+    ]);
+  } catch { /* ignore */ } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function discoverAgent(opts: DiscoverOptions): Promise<DiscoveredAgent> {
   const ctrl = opts.claudeCode ?? {};
   const env = agentEnv({
@@ -125,6 +139,8 @@ export async function discoverAgent(opts: DiscoverOptions): Promise<DiscoveredAg
       .map((o: any) => ({ name: String(o.value), description: o.description || undefined }));
 
     dbg(`agent ${agentVersion} → models: ${models.map((m) => m.id).join(", ") || "(none)"} | agents: ${customAgents.map((a) => a.name).join(", ") || "(none)"} | caps: ${JSON.stringify(promptCaps)}`);
+    // Close the session before the agent is killed, so its `claude` process ends with it.
+    await closeQuietly(connection, session?.sessionId);
     return { models, modes, promptCaps, currentModelId, agentVersion, customAgents };
   })();
 
