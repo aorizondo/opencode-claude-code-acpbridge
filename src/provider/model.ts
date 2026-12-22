@@ -42,6 +42,7 @@ import { McpHost, type McpToolDef } from "../acp/mcp-host.js";
 import { agentEnv, buildClaudeCodeOptions, claudeConfigDirOf, type ClaudeCodeControl } from "../acp/claude-config.js";
 import { BASE_PROMPT, POINTER_PROMPT } from "../acp/base-prompt.js";
 import { sanitizeHarnessText, systemUpdate } from "../acp/harness.js";
+import { hostToolName, prefixToolNames } from "./tool-names.js";
 import { setLink, updateUsage } from "../plugin/sessions.js";
 import { addAlwaysRule, evaluate as evaluateBridge, isCompoundCommand } from "../plugin/bridge-rules.js";
 import { DEBUG, logger } from "../log.js";
@@ -487,6 +488,16 @@ function isChildCall(options: LanguageModelV3CallOptions): boolean {
 /** Identity of what a session is CREATED with (`_meta.claudeCode.options` + system
  *  prompt mode). Model, effort and mode are applied live, so they don't count. */
 /** The system prompt mode a session runs under: `pointer` unless the config names another one. */
+/** The session's OpenCode tools (its toolsKey: the names, sorted, comma-joined). */
+function toolNamesOf(t: TurnState): string[] {
+  return t.toolsKey ? t.toolsKey.split(",") : [];
+}
+
+/** Another model's call in the history, named as Claude has the tool (when it has it). */
+function tagName(t: TurnState | null, name: string): string {
+  return t && toolNamesOf(t).includes(name) ? hostToolName(name) : name;
+}
+
 function systemModeOf(ctrl: ClaudeCodeControl): NonNullable<ClaudeCodeControl["systemPromptMode"]> {
   return ctrl.systemPromptMode ?? "pointer";
 }
@@ -1191,7 +1202,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           // project,local, no --strict-mcp-config) and the resumed session regains native tools +
           // the claude.ai connectors; without the prompt it loses the session's system prompt.
           const resumeMeta: any = { claudeCode: { options: sessionOptions(ctrl, resumeCwd) } };
-          const resumeSys = this.buildSystemPromptMeta(options.prompt, ctrl);
+          const resumeSys = this.buildSystemPromptMeta(options.prompt, ctrl, tools);
           if (resumeSys !== undefined) resumeMeta.systemPrompt = resumeSys;
           if (droppedClose && resumeId === droppedId) await settleWithin(droppedClose, CLOSE_WAIT_MS);
           const resumed = await this.conn.unstable_resumeSession({
@@ -1225,7 +1236,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         }
         if (cp) {
           const meta: any = { claudeCode: { options: sessionOptions(ctrl, resumeCwd) } };
-          const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl);
+          const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl, tools);
           if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
           try {
             const forked = await this.forkSessionAt(resumeId, resumeCwd, [serverConfig], meta, cp);
@@ -1247,7 +1258,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (!sessionId) {
       // OpenCode's system prompt → _meta.systemPrompt (preset/append/replace).
       const meta: any = { claudeCode: { options: sessionOptions(ctrl, cwd) } };
-      const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl);
+      const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl, tools);
       if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
       let session: any;
       try {
@@ -1481,7 +1492,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       await host.start();
       host.setTools(tools);
       const meta: any = { claudeCode: { options: sessionOptions(ctrl, t.cwd, extra) } };
-      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl);
+      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl, tools);
       if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
       const res = await this.forkSessionAt(t.sessionId, t.cwd, [host.getServerConfig()], meta, at);
       if (!res?.sessionId) throw new Error("fork returned no sessionId");
@@ -1548,7 +1559,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       ]);
       clearTimeout(timer);
       const meta: any = { claudeCode: { options: sessionOptions(ctrl, t.cwd) } };
-      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl);
+      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl, tools);
       if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
       const res = await this.conn.unstable_resumeSession({
         sessionId: t.sessionId,
@@ -2937,12 +2948,15 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private convertTools(tools: LanguageModelV3CallOptions["tools"]): McpToolDef[] {
     if (!tools) return [];
     const out: McpToolDef[] = [];
+    // A description names the other tools bare too ("use the read tool first"): as Claude has them.
+    const names = tools.filter((t) => (t as any).type === "function").map((t) => String((t as any).name));
     for (const t of tools) {
       if ((t as any).type === "function") {
         const name = (t as any).name;
+        const own = (t as any).description;
         out.push({
           name,
-          description: this.toolDescription(name, (t as any).description),
+          description: this.toolDescription(name, typeof own === "string" ? prefixToolNames(own, names) : own),
           inputSchema: (t as any).inputSchema ?? { type: "object", properties: {} },
           ...(this.parallelTools().includes(name) ? { annotations: { readOnlyHint: true } } : {}),
         });
@@ -3047,9 +3061,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         if (text && role) blocks.push({ type: "text", text: `<${role}>\n${text}\n</${role}>` });
       } else if (part.type === "tool-call") {
         const input = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? {});
-        blocks.push({ type: "text", text: `<tool_call name="${part.toolName}">${input}</tool_call>` });
+        blocks.push({ type: "text", text: `<tool_call name="${tagName(t, part.toolName)}">${input}</tool_call>` });
       } else if (part.type === "tool-result") {
-        blocks.push({ type: "text", text: `<tool_result name="${part.toolName}">${this.truncate(stripInjected(this.outputToText(part.output)))}</tool_result>` });
+        blocks.push({ type: "text", text: `<tool_result name="${tagName(t, part.toolName)}">${this.truncate(stripInjected(this.outputToText(part.output)))}</tool_result>` });
       } else if (part.type === "file") {
         blocks.push(this.fileToBlock(part) ?? { type: "text", text: `[Attachment ${part.mediaType ?? "file"} not supported by the agent]` });
       }
@@ -3064,8 +3078,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     for (const part of msg.content as any[]) {
       if ((part.type === "tool-call" || part.type === "tool-result") && t && this.isOwnId(t, part.toolCallId)) continue;
       if (part.type === "text") blocks.push({ type: "text", text: stripInjected(String(part.text ?? "")) });
-      else if (part.type === "tool-call") blocks.push({ type: "text", text: `<tool_call name="${part.toolName}">${JSON.stringify(part.input)}</tool_call>` });
-      else if (part.type === "tool-result") blocks.push({ type: "text", text: `<tool_result name="${part.toolName}">${this.truncate(this.outputToText(part.output))}</tool_result>` });
+      else if (part.type === "tool-call") blocks.push({ type: "text", text: `<tool_call name="${tagName(t, part.toolName)}">${JSON.stringify(part.input)}</tool_call>` });
+      else if (part.type === "tool-result") blocks.push({ type: "text", text: `<tool_result name="${tagName(t, part.toolName)}">${this.truncate(this.outputToText(part.output))}</tool_result>` });
       else if (part.type === "file") blocks.push(this.fileToBlock(part) ?? { type: "text", text: `[Attachment ${part.mediaType ?? "file"} not supported by the agent]` });
     }
     return blocks;
@@ -3103,11 +3117,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   /** OpenCode's system text → `_meta.systemPrompt` per mode. `pointer` is a FIXED prompt
    *  (basePrompt + the pointer) whatever OpenCode sends: the client's text travels in the first
    *  message instead (see pointerBlocks). */
-  private buildSystemPromptMeta(prompt: LanguageModelV3CallOptions["prompt"], ctrl: ClaudeCodeControl): unknown {
+  private buildSystemPromptMeta(prompt: LanguageModelV3CallOptions["prompt"], ctrl: ClaudeCodeControl, tools: McpToolDef[]): unknown {
     const mode = systemModeOf(ctrl);
     if (mode === "preset") return undefined;
     if (mode === "pointer") return [ctrl.basePrompt ?? BASE_PROMPT, POINTER_PROMPT].map((s) => s.trim()).filter(Boolean).join("\n\n");
-    const text = sanitizeHarnessText(systemText(prompt));
+    // Tools named as Claude has them (mcp__host__<tool>); the session's identity (systemKey) keeps the raw text.
+    const text = prefixToolNames(sanitizeHarnessText(systemText(prompt)), tools.map((x) => x.name));
     if (!text) return undefined;
     return mode === "replace" ? text : { append: text };
   }
@@ -3151,7 +3166,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  transcript holds only the earlier copy), then as `<system-update>` diffs. The session's own
    *  system prompt never changes, so it is the same for every session (see buildSystemPromptMeta). */
   private pointerBlocks(t: TurnState, prompt: LanguageModelV3CallOptions["prompt"]): any[] {
-    const full = sanitizeHarnessText(systemText(prompt)).trim();
+    const full = prefixToolNames(sanitizeHarnessText(systemText(prompt)), toolNamesOf(t)).trim();
     const before = t.lastSystem;
     t.lastSystem = full;
     if (before === undefined) {

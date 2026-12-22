@@ -579,6 +579,14 @@ top-level `claudeCode` options ([below](#native-features-outside-preset)). The p
   MCP: OpenCode's own (`read`, `write`, `bash`, `edit`, `grep`…) and those of your MCP servers.
   They run in OpenCode, with its permissions, TUI and history.
   - They're in `allowedTools: ["mcp__host"]`, so they **don't prompt twice**.
+  - Claude has them as `mcp__host__<tool>`, while the prompts around them say `shell` or
+    `hindsight_search_pages`. What Claude reads is rewritten to those names, whatever the prompt:
+    OpenCode's system prompt (`replace`/`append`, and `pointer`'s operator instructions), the tool
+    descriptions and other models' calls in the history. A name no prose uses (with `_`, `-`, `.`
+    or a digit) is rewritten wherever it stands; a plain word (`read`, `shell`) only where it is
+    plainly the tool — in backticks, as a call (`read(`) or before "tool". Prose, fenced code,
+    tool outputs and your own messages are left as they are. Before this, a copied bare name got
+    "No such tool available" (`⚙ shell — failed` in the answer).
   - Claude's own versions are disabled: `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `Glob`,
     `Grep`, `WebFetch`, `TodoWrite`. Whatever Claude reads lands in OpenCode's history, which
     another model may need later.
@@ -872,6 +880,7 @@ src/
     model.ts            # ACPOrchestratorModel (LanguageModelV3): turns, persistent session / resume / fork,
                         #   tool-call queue and batching, steer/abort, question bridge, usage, compaction
     history.ts          # history fingerprint: legacy keys + anchors (historyMode), normalisation
+    tool-names.ts       # OpenCode's tool names → mcp__host__<tool> in what Claude reads
     recorder.ts         # ACP_RECORD: records OpenCode's real prompts and every decision
     env.ts              # configuration from environment variables
   acp/

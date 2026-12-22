@@ -8,6 +8,19 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Calls to tools that "don't exist" (`⚙ shell — failed`).** OpenCode's tools reach Claude as
+  `mcp__host__<tool>`, but every prompt around them names them bare — OpenCode's, the agents' and
+  plugins' instructions, AGENTS.md, the tool descriptions, other models' calls replayed as
+  `<tool_call name="shell">`. Claude now and then copied the bare name (`shell`, `read`, `grep`,
+  `execute`, `hindsight_search_pages`…), got "No such tool available" and often repeated it. What
+  Claude reads is now rewritten to the names it has, for any prompt: the request's tool names, a
+  distinctive one (`_`, `-`, `.`, a digit) wherever it stands, a plain word only in code form
+  (backticks, a call, "the read tool"); prose, fenced code, tool outputs and the user's messages are
+  left alone. The session keeps its identity (the raw system prompt), and a rewritten system prompt
+  was checked to still bill as the subscription.
+
 ## [0.19.0] — 2026-12-22
 
 ### Changed
