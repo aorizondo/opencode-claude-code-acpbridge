@@ -41,7 +41,7 @@ with no OpenCode equivalent, and they go through the **permission bridge** (§4)
   (TUI/run)      │      • provider.transform:           • doStream(prompt, tools)        │
                  │      • registers the acp provider    • ACPOrchestratorModel           │
                  │      • agent.transform:              persistent ACP session           │
-                 │          claude-<mode> + rules ────► providerOptions.acp              │
+                 │          claude/claude-plan + rules ──► providerOptions.acp              │
                  │      • session.hook("context"): ◄─── ocSession/ocAgent/resume*        │
                  │          session id + options ─────► + per-agent mode/effort          │
                  │      • event: session.revert.* → clearLink                            │
@@ -55,7 +55,7 @@ with no OpenCode equivalent, and they go through the **permission bridge** (§4)
                                                            │  spawns over stdio
                                                            ▼
                                              mcp-runtime.js (node) ──TCP──► McpHost
-                                             (MCP server "opencode", defers tools/call)
+                                             (MCP server "host", defers tools/call)
 ```
 
 - **ACP channel:** stdio between the provider and `claude-agent-acp` (newline-delimited
@@ -174,7 +174,7 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
 - **"Clean brain" by default:**
   - `tools: []`, `settingSources: []`;
   - `strictMcpConfig: true`, so no claude.ai connectors;
-  - `allowedTools: ["mcp__opencode"]`, so OpenCode's own tools never trigger a second prompt.
+  - `allowedTools: ["mcp__host"]`, so OpenCode's own tools never trigger a second prompt.
 - **Config dir:** the default is `configDir: false`. The agent keeps its state in your
   `~/.claude`, so sessions can be resumed with `claude --resume <id>`. That doesn't pull in
   your ecosystem: `settingSources`/`tools`/`strictMcpConfig` still decide what loads.
@@ -196,10 +196,11 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
   Without `command` (or `ACP_COMMAND`) it registers nothing, so you can declare the provider
   by hand. An `acp` provider that already exists is kept as it is.
 - **`agent.transform`:**
-  - **Injection.** Adds one `claude-<mode>` agent per session mode discovery reported
-    (`modeAgentDefs` in `pairing.ts`; `default` first, `plan` with variant `high`, the six
-    known modes when discovery has none), or the plugin's `options.agents`, which **replaces**
-    that list; `agents: false` injects none. It only fills empty fields
+  - **Injection.** Only in `preset` mode it adds `claude` (session mode `default`) and
+    `claude-plan` (session mode `plan`, variant `high`) (`claudeAgentDefs` in `pairing.ts`,
+    via `agentDefs()` in `index.ts`), or the plugin's `options.agents` record, which
+    **replaces** them; `agents: false` injects none. Outside `preset` only an explicit
+    `agents` record adds agents. It only fills empty fields
     (`description`, `model`), so it stays idempotent across config reloads and respects your
     config.
   - **Rules it adds.** `{action:"question", resource:"*", effect:"allow"}` when the agent has
@@ -222,6 +223,17 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
   hook.
 - **`session.hook("title")`:** names the session from the first user message with no model
   call (`titleFrom`), unless the `titleFromModel` option is set.
+- **Slash commands** (`ctx.command.transform` + `ctx.session.synthetic`; the answer is a bridge
+  note that never reaches the model):
+  - `/sessions-acp [all|<text>]`: `sessions-command.ts`;
+  - `/session-import-acp [all|<text>|<session id>]`: `session-import.ts` (pure helpers) and
+    `acp-sessions.ts` (the ACP I/O);
+  - `/restart-acp`: `restart-command.ts` renders the result. The plugin reaches the provider
+    through the process-global registry `liveOrchestrators()` in `provider/model.ts`, because
+    OpenCode may load plugin and provider as separate module instances.
+- **`contextWindows`:** a model transform fed by `contextWindowListeners()` from the provider:
+  the window Claude Code reports at the end of a turn. It is persisted in
+  `~/.acp-model-provider/context-windows.json`, and `ctx.model.reload()` runs when it changes.
 - **`event.subscribe`:**
   - `session.revert.committed|cleared` → `clearLink`, so a restart never resumes a session
     that remembers undone turns. The live session handles the revert itself (`smartRevert`,
@@ -464,8 +476,8 @@ building config, `setSessionMode`) spend no tokens.
 
 ## 6. Extending
 
-- **New built-in agents:** they come from the discovered modes (`modeAgentDefs()` in
-  `plugin/pairing.ts`, called by `agentDefs()` in `plugin/index.ts`).
+- **New built-in agents:** they come from `claudeAgentDefs()` in
+  `plugin/pairing.ts`, called by `agentDefs()` in `plugin/index.ts`.
   - Each entry is `{ name, description, model, variant, options }`.
   - Users replace the whole list with a plain-object `plugins[].options.agents` (no merge
     with the built-in profile), or turn it off with `agents: false`.

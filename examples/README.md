@@ -15,7 +15,7 @@ into `opencode.json` at the root of a project. Merge it with what you already ha
 
 | File | Use case | Key settings |
 |---|---|---|
-| [`01-minimal.jsonc`](01-minimal.jsonc) | **Get started**: the plugin registers everything; usage goes against your subscription. | `plugins[]` with `{package, options:{command}}` |
+| [`01-minimal.jsonc`](01-minimal.jsonc) | **Get started**: the plugin registers everything; usage goes against your subscription. Pick any agent and the `acp/default` model. | `plugins[]` with `{package, options:{command}}` |
 | [`02-per-agent-permissions.jsonc`](02-per-agent-permissions.jsonc) | **Limit what an agent can do** without touching the plugin. | `agents.*.permissions` (rules) |
 | [`03-opencode-fidelity.jsonc`](03-opencode-fidelity.jsonc) | Claude **follows OpenCode's system prompt and agents** (billed as *extra usage*). | `claudeCode.systemPromptMode: "append"` |
 | [`04-model-and-effort.jsonc`](04-model-and-effort.jsonc) | **Choose model and effort** (fast and cheap, or maximum quality), plus an extra agent. | `agents.*.model` with `#variant` (`acp/default#max`) |
@@ -35,8 +35,8 @@ Notes for all of them:
   - Refresh the model list: `npx opencode-claude-code-acpbridge sync claude-agent-acp`.
 - **Requirement.** The ACP agent is `@agentclientprotocol/claude-agent-acp` (binary
   `claude-agent-acp`); install it with `npm i -g @agentclientprotocol/claude-agent-acp`.
-- **CLI.** `opencode run --agent claude -m acp/default "…"`. Without `-m`, `run` ignores
+- **CLI.** `opencode run -m acp/default "…"` (with `systemPromptMode: "preset"` you can add `--agent claude`). Without `-m`, `run` ignores
   the agent's `model` and uses the global model from your config: that's how the V2 CLI works.
-- **Agent definitions.** The plugin's `options.agents` **replaces** the built-in `claude-<mode>`
-  agents. To add an extra agent and keep the built-in ones, declare it in OpenCode's
+- **Agent definitions.** The plugin's `options.agents` **replaces** the built-in `claude` /
+  `claude-plan` agents (`preset` only). To add an extra agent and keep the built-in ones, declare it in OpenCode's
   own `agents` section with an `acp/…` model (example 04).

@@ -12,7 +12,12 @@
   // that tool's permission request without a dialog. See 08-permission-bridge.jsonc.
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    { "package": "opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }
+    { "package": "opencode-claude-code-acpbridge",
+      "options": {
+        "command": "claude-agent-acp",
+        // The `claude` and `claude-plan` agents below exist only in `preset` mode.
+        "claudeCode": { "systemPromptMode": "preset" }
+      } }
   ],
   "agents": {
     "claude": {

@@ -24,7 +24,8 @@ add features. This one adds two things:
 
 - a **model provider** called `acp`, which sends your prompts to Claude Code over ACP (the
   Agent Client Protocol) instead of calling an API directly;
-- two **agents**, `claude-code` and `claude-code-plan`, preconfigured to use that provider.
+- two **agents**, `claude` and `claude-plan`, preconfigured to use that provider. They exist only
+  with `claudeCode.systemPromptMode: "preset"`; the default (`pointer`) adds no agent.
 
 In V1 you declared the provider yourself and the plugin patched OpenCode's config at startup.
 In V2 the plugin registers the provider and the agents itself through V2's plugin API. Your
@@ -85,7 +86,7 @@ When several rules match, the **last** one wins.
 ```jsonc
 {
   "agents": {
-    "claude-code": {
+    "claude": {
       "permissions": [
         { "action": "Skill", "resource": "*", "effect": "allow" },
         { "action": "WebSearch", "resource": "*", "effect": "ask" }
@@ -114,7 +115,7 @@ V2's agent config has no `options` field, so the Claude-specific options moved i
 
 ```jsonc
 // V1
-{ "agent": { "claude-code": { "options": { "mode": "default", "effort": "high" } } } }
+{ "agent": { "claude": { "options": { "mode": "default", "effort": "high" } } } }
 
 // V2
 {
@@ -123,7 +124,7 @@ V2's agent config has no `options` field, so the Claude-specific options moved i
     "options": {
       "command": "claude-agent-acp",
       "agents": {
-        "claude-code": {
+        "claude": {
           "description": "Claude Code (subscription)",
           "model": "default",
           "options": { "mode": "default", "effort": "high" }
@@ -134,8 +135,8 @@ V2's agent config has no `options` field, so the Claude-specific options moved i
 }
 ```
 
-> ⚠️ Setting `options.agents` **replaces** the two built-in agent definitions (`claude-code`,
-> `claude-code-plan`) instead of being merged with them. Agents you leave out are not
+> ⚠️ Setting `options.agents` **replaces** the two built-in agent definitions (`claude`,
+> `claude-plan`) instead of being merged with them. Agents you leave out are not
 > registered. The built-in native feature set (`nativeTools`, `nativeSubagents`, `nativeSkills`,
 > `projectMemory`) is not added back either. If you only want to tweak one setting, copy the
 > full definitions from the [README](README.md) and change what you need.
@@ -171,8 +172,10 @@ On OpenCode 2.0.14, `opencode run` without `-m` ignored the agent's `model` and 
 global model. Pass the model explicitly to be safe:
 
 ```sh
-opencode run -m acp/default --agent claude-code "your prompt"
+opencode run -m acp/default --agent claude "your prompt"
 ```
+
+`--agent claude` needs `claudeCode.systemPromptMode: "preset"`; without it, drop `--agent`.
 
 ### 8. Updating the plugin
 
@@ -189,7 +192,7 @@ this plugin:
 - Set `ACP_DEBUG=1` before starting OpenCode. The plugin then logs
   `[acp-plugin] auto-registered provider 'acp' (aisdk:…) — models: …`, both to stderr and to
   `~/.acp-model-provider/logs/acp-YYYYMMDD.log`.
-- Pick the `claude-code` agent and send a message.
+- Pick the `claude` agent (needs `claudeCode.systemPromptMode: "preset"`) or any agent with the `acp/default` model, and send a message.
 - To test the permission bridge, ask for something that uses a native tool (a Skill, or
   leaving plan mode). The `question` dialog appears and the turn continues after you answer.
 - Revert a message in the TUI. With `ACP_DEBUG=1` the log shows
@@ -289,7 +292,7 @@ effect     = last candidate whose resource matches the target ?? "ask";   // def
 - `action: "*"` rules (V2's `*: allow` defaults) do not apply to the bridge. It keeps V1's
   default of **asking** for Claude's native tools and avoids accidental auto-allow.
 - The rules are published from `ctx.agent.transform`, and replayed on config reload. Since
-  0.10.0 that covers every agent, not only `claude-code*`, because a subagent can inherit the
+  0.10.0 that covers every agent, not only `claude*`, because a subagent can inherit the
   `acp` model.
 - The injected agents get `{ action: "question", resource: "*", effect: "allow" }` when they
   have the `question` tool, so the tool's own permission check doesn't prompt twice.

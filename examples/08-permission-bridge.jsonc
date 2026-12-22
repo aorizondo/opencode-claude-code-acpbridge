@@ -20,7 +20,12 @@
   // and keeps planning; typing your own answer sends it back as feedback).
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    { "package": "opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }
+    { "package": "opencode-claude-code-acpbridge",
+      "options": {
+        "command": "claude-agent-acp",
+        // The `claude` agent below exists only in `preset` mode.
+        "claudeCode": { "systemPromptMode": "preset" }
+      } }
   ],
   "agents": {
     "claude": {

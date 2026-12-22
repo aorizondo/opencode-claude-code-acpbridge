@@ -17,5 +17,5 @@
       } }
   ]
   // With this, any OpenCode agent that uses an acp/* model follows its own system
-  // prompt. To go back to the subscription, remove systemPromptMode (default "preset").
+  // prompt. To go back to the subscription, remove systemPromptMode (the default is "pointer", which also uses your subscription).
 }

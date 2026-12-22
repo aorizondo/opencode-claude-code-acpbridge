@@ -50,6 +50,12 @@
   // (session link, resume data, per-agent options). Since `acp` already exists, it
   // doesn't overwrite it.
   "plugins": [
-    { "package": "opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }
+    { "package": "opencode-claude-code-acpbridge",
+      "options": {
+        "command": "claude-agent-acp",
+        // Must agree with `settings.claudeCode` of the provider above. Without it the
+        // plugin acts non-exclusive: no agents, no pairing, mode forced to default.
+        "claudeCode": { "systemPromptMode": "preset" }
+      } }
   ]
 }

@@ -12,9 +12,12 @@
         "claudeCode": {
           // Defaults for every use of the provider, when the agent/variant doesn't set them:
           "effort": "high",
-          // Setting `thinking` replaces the default ({type:"enabled", display:"summarized"}).
+          // Setting `thinking` replaces the default ({type:"adaptive", display:"summarized"}).
           // Keep `display: "summarized"`, or the reasoning block stops showing in OpenCode.
-          "thinking": { "type": "enabled", "budgetTokens": 16000, "display": "summarized" }
+          // Don't use {type:"enabled", budgetTokens}: Opus 4.7+ / 5.x models reject it.
+          "thinking": { "type": "adaptive", "display": "summarized" },
+          // The `claude` agent below exists only in `preset` mode.
+          "systemPromptMode": "preset"
         }
       } }
   ],
@@ -32,5 +35,5 @@
     }
   }
   // Don't add agents through the plugin's `options.agents` just to get an extra one:
-  // that list REPLACES the built-in claude-<mode> agents (see 05-custom-agents.jsonc).
+  // that list REPLACES the built-in `claude` / `claude-plan` agents (see 05-custom-agents.jsonc).
 }

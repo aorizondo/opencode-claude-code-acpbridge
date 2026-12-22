@@ -8,9 +8,10 @@
   "plugins": [
     { "package": "opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }
   ]
-  // How to use it: in the TUI pick the "claude" agent (it brings the
-  // "acp/default" model). From the command line:
-  //   opencode run --agent claude -m acp/default "…"
+  // How to use it: in the TUI pick any agent and the "acp/default" model (with
+  // `systemPromptMode: "preset"` the `claude` agent appears and brings that model).
+  // From the command line:
+  //   opencode run -m acp/default "…"
   // If the `claude` binary is not found automatically, add to "options":
   //   "claudeExecutable": "/path/to/claude"
   // Local development: "package" can be the DIRECTORY of your checkout instead of
