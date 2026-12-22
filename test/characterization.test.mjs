@@ -767,6 +767,11 @@ test("2c: a usage-limit failure becomes a clear, non-retryable error", async () 
   assert.equal(e.responseHeaders["x-should-retry"], "false");
   assert.doesNotMatch(e.message, /try again|retry|overloaded|exhausted|unavailable/i);
   assert.equal(limitError(new Error("Overloaded")), undefined);
+  // Not a usage limit: the context is full (Claude Code's own message), or a 429 in some output.
+  assert.equal(limitError(new Error("Context limit reached · /compact or /clear to continue")), undefined);
+  assert.equal(limitError(new Error("tool output: HTTP 429 from example.com")), undefined);
+  // The subscription's own wording.
+  assert.ok(limitError(new Error("You've hit your session limit · resets 5pm")));
 });
 
 test("2c: a limit reported as an ACP error kind is recognised too", async () => {

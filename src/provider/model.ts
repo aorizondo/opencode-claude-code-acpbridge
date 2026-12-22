@@ -596,7 +596,10 @@ export function isInterruptedCycle(err: unknown): boolean {
  *  isn't retried in a loop against an exhausted subscription. */
 export function limitError(err: unknown): APICallError | undefined {
   const raw = errorText(err);
-  if (!/usage limit|rate[ _-]?limit|billing_error|hit your limit|limit reached|out of (?:extra )?usage|quota exceeded|\b429\b/i.test(raw)) return undefined;
+  // Real limits only: "usage limit reached|<epoch>", "you've hit your session/weekly limit",
+  // rate_limit_error, billing_error, out of (extra) usage — not any "limit reached" ("Context limit
+  // reached · /compact") nor a stray 429 in some output.
+  if (!/usage limit|hit your (?:\w+ )?limit|rate[ _-]?limit|billing_error|out of (?:extra )?usage|quota exceeded/i.test(raw)) return undefined;
   const epoch = raw.match(/\|(\d{10})\b/)?.[1];
   const resets = raw.match(/resets? (?:at )?([^.,;\n"]+)/i)?.[1]?.trim();
   const when = epoch ? new Date(Number(epoch) * 1000).toLocaleString() : resets;

@@ -8,6 +8,14 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Usage limits recognised by their real wording.** "You've hit your session limit · resets …" was not
+  taken for a usage limit (only "hit your limit" was), so OpenCode retried it for about 84 s; and any
+  "… limit reached" (Claude Code's "Context limit reached · /compact or /clear") or a stray 429 in an
+  error's text was reported as a usage limit. Found while porting these fixes to acp-openai-gateway.
+- **The file lock removes only its own lock file**, never one another process took over as stale.
+
 ## [0.18.1] — 2026-12-22
 
 ### Fixed

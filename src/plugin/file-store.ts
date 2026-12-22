@@ -1,7 +1,7 @@
 // Files under ~/.acp-model-provider shared by every OpenCode process (and by the plugin and
 // provider halves): written whole and atomically, and read-modify-write under a lock so two
 // processes updating different keys don't drop each other's update.
-import { closeSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 /** A lock older than this was left by a process that died holding it (the work under it takes
@@ -55,12 +55,19 @@ export function withFileLock<T>(file: string, fn: () => T): T {
       Atomics.wait(pause, 0, 0, 5);
     }
   }
+  let mine: number | undefined;
+  if (fd !== undefined) {
+    try { mine = fstatSync(fd).ino; } catch { /* unknown: removed by path below */ }
+  }
   try {
     return fn();
   } finally {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* ignore */ }
-      try { rmSync(lock, { force: true }); } catch { /* ignore */ }
+      // Only our own lock: one taken over as stale meanwhile now belongs to another writer.
+      try {
+        if (mine === undefined || statSync(lock).ino === mine) rmSync(lock, { force: true });
+      } catch { /* already gone */ }
     }
   }
 }
