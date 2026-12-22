@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import "./helpers.mjs";
 
@@ -221,6 +221,56 @@ test("pairing watcher: a Claude Code agent picked on another model is moved to a
     assert.equal(switched.length, 1, "the pair is fixed once");
     assert.equal(String(switched[0].sessionID), "ses_w1");
     assert.equal(String(switched[0].model.providerID), "acp");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("discovery: an expired cache registers at once and is refreshed in the background", async () => {
+  const dir = join(root, `config-${seq++}`);
+  const spawnLog = join(root, `spawns-${seq++}.log`);
+  const script = join(root, `slow-${seq++}.mjs`);
+  writeFileSync(script, [
+    `import { appendFileSync } from "node:fs";`,
+    `appendFileSync(process.env.SPAWN_LOG, "x\\n");`,
+    `await new Promise((r) => setTimeout(r, 1500)); // an agent slow to start`,
+    `await import(process.env.REAL_FAKE);`,
+  ].join("\n"));
+  const command = process.execPath;
+  const args = [script];
+  const claudeExecutable = "/bin/true";
+  const env = { SPAWN_LOG: spawnLog, REAL_FAKE: pathToFileURL(FAKE).href };
+  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claudeExecutable, v: 3, b: process.env.ANTHROPIC_BASE_URL, e: env }));
+  const cacheFile = join(homedir(), ".acp-model-provider", "discovery.json");
+  mkdirSync(dirname(cacheFile), { recursive: true });
+  const expired = Date.now() - 2 * 60 * 60 * 1000; // TTL is 1h
+  writeFileSync(cacheFile, JSON.stringify({
+    ts: expired,
+    key: modelKey,
+    data: { models: [{ id: "stale-model", name: "Stale" }], modes: [], promptCaps: {}, agentVersion: "0.112.0" },
+  }));
+
+  const added = [];
+  const started = Date.now();
+  const cleanup = await setupPlugin({
+    options: { command, args, claudeExecutable, claudeAgents: false, claudeCode: { configDir: dir } },
+    env,
+    added,
+  });
+  const elapsed = Date.now() - started;
+  try {
+    assert.ok(elapsed < 1200, `setup waited for the agent (${elapsed} ms)`);
+    assert.ok((added[0]?.models ?? []).some((m) => String(m.id) === "stale-model"), "registered with the last known models");
+    let refreshed;
+    for (let i = 0; i < 200 && !refreshed; i++) {
+      const cache = JSON.parse(readFileSync(cacheFile, "utf8"));
+      if (cache.ts > expired) refreshed = cache;
+      else await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(refreshed, "the background discovery refreshed the cache");
+    assert.equal(refreshed.key, modelKey);
+    assert.ok(!(refreshed.data.models ?? []).some((m) => m.id === "stale-model"), "with what the agent offers now");
+    assert.equal(readFileSync(spawnLog, "utf8").split("\n").filter(Boolean).length, 1, "one spawn");
   } finally {
     await cleanup();
   }

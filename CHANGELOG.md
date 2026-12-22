@@ -8,6 +8,14 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **Startup no longer waits for the agent when the discovery cache expired.** The models were
+  discovered again (the agent spawned, seconds) on the first start after an hour, and OpenCode lists a
+  location's models only once every plugin has set up, so they all appeared that much later. The
+  provider now registers at once with the last known models and the agent is asked again in the
+  background; a model it added shows from the next start. Only a start with no cache at all waits.
+
 ## [0.19.1] — 2026-12-22
 
 ### Fixed

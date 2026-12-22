@@ -316,15 +316,39 @@ export const ACPPlugin = Plugin.define({
         let discovered = readCacheKeyed<DiscoveredAgent>("discovery.json", DISCOVERY_TTL, modelKey);
         let listed: ListedAgent[] | null = listingKey ? readCacheEntry<ListedAgent[]>("custom-agents.json", DISCOVERY_TTL, listingKey) : [];
         if (discovered) dbg("discovery from cache");
+        // One discovery for every instance (single flight); each caches what it serves.
+        const discoverNow = async (): Promise<{ models: DiscoveredAgent; agents: ListedAgent[] }> => {
+          const fresh = await singleFlight(discoveryInflight, modelKey, () =>
+            discoverAgent({ ...discOpts, listCustomAgents } as any));
+          const { customAgents: _listed, ...models } = fresh;
+          writeCache("discovery.json", models, modelKey);
+          const agents = fresh.customAgents ?? [];
+          if (listingKey) writeCacheEntry("custom-agents.json", listingKey, agents);
+          return { models, agents };
+        };
+        // A discovery spawns the agent (seconds), and OpenCode lists a location's models only once every
+        // plugin has set up: an expired entry is still the last known agent, so the provider registers
+        // with it now and the refreshed one is the next start's.
+        if (!discovered) {
+          const stale = readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey);
+          if (stale) {
+            discovered = stale;
+            if (listed === null && listingKey) listed = readCacheEntryStale<ListedAgent[]>("custom-agents.json", listingKey);
+            dbg("discovery from an expired cache — refreshing it in the background");
+            const ids = (m?: DiscoveredAgent | null) => (m?.models ?? []).map((x) => x.id).join(",");
+            void discoverNow().then(
+              (fresh) => {
+                if (ids(fresh.models) !== ids(stale)) log.note(`agent models changed (${ids(fresh.models) || "none"}): OpenCode lists them from the next start`);
+              },
+              (e) => dbg(`background discovery failed: ${e instanceof Error ? e.message : String(e)}`),
+            );
+          }
+        }
         if (!discovered) {
           try {
-            const fresh = await singleFlight(discoveryInflight, modelKey, () =>
-              discoverAgent({ ...discOpts, listCustomAgents } as any));
-            const { customAgents: _listed, ...models } = fresh;
-            discovered = models;
-            writeCache("discovery.json", discovered, modelKey);
-            listed = fresh.customAgents ?? [];
-            if (listingKey) writeCacheEntry("custom-agents.json", listingKey, listed);
+            const fresh = await discoverNow();
+            discovered = fresh.models;
+            listed = fresh.agents;
           } catch (e) {
             // Discovery failed: keep the provider with the last known models even if expired.
             discovered = readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey);

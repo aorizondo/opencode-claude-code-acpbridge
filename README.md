@@ -142,8 +142,11 @@ connection. It fills in their metadata (context, cost, modalities) from
 the plugin also adds the `claude` and `claude-plan` agents. Check from a terminal with
 `opencode models | grep acp/`.
 
-- **Discovery is cached for 1 hour** in `~/.acp-model-provider/`. Only the first start (or the
-  first after the cache expires) pays the 3–5 s it takes to start the agent. Force a refresh
+- **Discovery is cached for 1 hour** in `~/.acp-model-provider/`. Only the very first start pays
+  the 3–5 s it takes to start the agent: once the cache expires, the provider registers at once with
+  the last known models and the agent is asked again in the background (a model it added shows from
+  the next start). OpenCode lists a location's models only once every plugin has set up, so a slow
+  discovery held them all back. Force a refresh
   with `npx opencode-claude-code-acpbridge sync claude-agent-acp`, which clears the discovery,
   models.dev and custom-agents caches.
 - **Metadata** comes from the models.dev catalogue: the fresher of OpenCode's copy
