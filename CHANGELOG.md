@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.19.1] — 2026-12-22
+
 ### Fixed
 
 - **Calls to tools that "don't exist" (`⚙ shell — failed`).** OpenCode's tools reach Claude as
