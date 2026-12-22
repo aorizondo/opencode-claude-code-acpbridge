@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.19.2] — 2026-12-22
+
 ### Changed
 
 - **Startup no longer waits for the agent when the discovery cache expired.** The models were
