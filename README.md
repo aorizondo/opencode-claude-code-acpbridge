@@ -85,7 +85,9 @@ OpenCode (orchestrator)                 opencode-claude-code-acpbridge          
   - those of the **MCP servers configured in OpenCode**.
 - **Claude starts with a "clean brain"**: none of its built-in tools, and none of the skills,
   hooks, agents, plugins or MCP servers in your `~/.claude`. It also gets none of the
-  **connectors of your claude.ai account** (Gmail, Drive, …), thanks to `strictMcpConfig`. The
+  **connectors of your claude.ai account** (Gmail, Drive, …), thanks to `strictMcpConfig`, and
+  none of Claude Code's **auto memory** (`~/.claude/projects/<project>/memory/`), which Claude
+  Code would otherwise inject into every session whatever the setting sources (`autoMemory`). The
   `claude` and `claude-plan` agents (`preset` mode) switch some native capabilities back on; elsewhere you
   turn them on in the top-level `claudeCode` options. See
   [Tools and the permission bridge](#tools-and-the-permission-bridge).
@@ -298,7 +300,7 @@ the provider.
 | `agents` | `false \| Record` | — | `claude`, `claude-plan` in `preset` | `false` injects no agents. A `Record` **replaces** the default `claude` / `claude-plan` definitions entirely, including their native toolset ([details](#agents-and-subagents)). Outside `preset` a Record only adds agents: its `options.mode` is ignored (one log note). |
 | `agentModel` | `string` | — | `"default"` | Model of the injected `claude` / `claude-plan` agents (`preset`). |
 | `pairModels` | `boolean` | — | `true` | In `preset`: reserve the provider's models for the `claude` / `claude-plan` agents, and those agents for the provider's models ([details](#models-are-paired-with-the-claude-code-agents)). `false` lets any agent use any model. Outside `preset` pairing is always off. |
-| `memoryAccess` | `boolean` | — | `true` | Let Claude Code read and write its auto memory (`<configDir>/projects/<project>/memory/`, `~/.claude` by default) without an `external_directory` prompt: in `preset` the Claude Code agents, otherwise requests whose session last ran on the provider. A deny you configure for that path still wins. `false` asks as before. |
+| `memoryAccess` | `boolean` | — | `claudeCode.autoMemory` (off) | While Claude Code's auto memory is on (`claudeCode.autoMemory: true`), let it read and write that memory (`<configDir>/projects/<project>/memory/`, `~/.claude` by default) without an `external_directory` prompt: in `preset` the Claude Code agents, otherwise requests whose session last ran on the provider. A deny you configure for that path still wins. `false` asks as before. |
 | `claudeAgents` | `boolean` | — | `true` | Register your own Claude Code agents as OpenCode subagents ([details](#your-claude-code-agents)). `false`: none. |
 | `contextWindows` | `boolean \| Record<string, number>` | — | `true` | Announce each model's **real** context window instead of models.dev's figure: the one Claude Code reports at the end of every turn (`result.modelUsage[].contextWindow`, forwarded by the agent as `usage_update.size`). Kept in `~/.acp-model-provider/context-windows.json` and applied with a model reload, so OpenCode compacts and shows usage against it. Until a model has run once, the catalogue figure applies. An object sets windows by hand (`{ "sonnet": 400000 }`, wins over the reported one); `false` keeps the catalogue figures. Only applies when the plugin registers the provider itself (`command` set), not with a manually declared provider. |
 | `titleFromModel` | `boolean` | — | `false` | Let the model title sessions. By default the plugin titles them from the first user message, with no model call. |
@@ -323,6 +325,7 @@ the provider.
 | `nativeSkills` | `boolean \| string[]` | — | Claude Code skills (adds the `Skill` tool). `true` loads `~/.claude/skills` and `~/.claude/agents` (`settingSources: "user"`) with your hooks disabled. A `string[]` loads them the same way but enables only the listed skills (the others are hidden from Claude and refused). |
 | `skillShell` | `boolean` | `false` | Lets skills use the native `Bash`. By default they work through OpenCode's tools. |
 | `projectMemory` | `boolean` | — | Loads the project's `CLAUDE.md` / `AGENTS.md` (`settingSources: "project"`). |
+| `autoMemory` | `boolean` | `false` | Claude Code's auto memory: the `MEMORY.md` of `<configDir>/projects/<project>/memory/`, which Claude Code injects into **every** session (setting sources and the system prompt mode don't stop it), and the memory files Claude keeps updating there. Off by default: the agent starts with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, unless that variable is already set (plugin `env` or the environment). `true` leaves it to Claude Code and turns `memoryAccess` on. Applies to the agent process, not per agent. |
 | `agents`, `hooks`, `mcpServers`, `plugins`, `systemPrompt` | — | — | Inject your own subagents, hooks, MCP servers, plugins or an advanced system prompt. |
 | `options` | `Record<string,unknown>` | — | Free passthrough to `_meta.claudeCode.options`, for any Claude Agent SDK option. |
 

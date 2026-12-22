@@ -251,13 +251,13 @@ test("the plugin's env option picks the config dir the agent files come from", a
   });
 });
 
-test("memory access: exclusive → the Claude Code agents; otherwise the session's latest primary request decides", async () => {
+test("memory access (auto memory on): exclusive → the Claude Code agents; otherwise the session's latest primary request decides", async () => {
   const configDir = configDirWith();
   const memory = `${configDir}/projects/-work-app/memory/*`;
   const evaluate = (sessionID, agent) => ({ sessionID, agent, action: "external_directory", resources: [memory], effect: "ask" });
   const request = (sessionID, providerID, agent = "build") => ({ sessionID, model: { providerID }, agent, system: [], messages: [], tools: {}, options: {} });
 
-  await withSetup({ options: pluginOptions({ claudeCode: { configDir, systemPromptMode: "preset" } }), env: { FAKE_CUSTOM_AGENTS: "[]" } }, async ({ permission }) => {
+  await withSetup({ options: pluginOptions({ claudeCode: { configDir, systemPromptMode: "preset", autoMemory: true } }), env: { FAKE_CUSTOM_AGENTS: "[]" } }, async ({ permission }) => {
     const claude = evaluate("ses_m", "claude");
     permission()(claude);
     assert.equal(claude.effect, "allow");
@@ -266,7 +266,7 @@ test("memory access: exclusive → the Claude Code agents; otherwise the session
     assert.equal(build.effect, "ask");
   });
 
-  await withSetup({ options: pluginOptions({ claudeCode: { configDir } }), env: { FAKE_CUSTOM_AGENTS: "[]" } }, async ({ permission, environment, compaction }) => {
+  await withSetup({ options: pluginOptions({ claudeCode: { configDir, autoMemory: true } }), env: { FAKE_CUSTOM_AGENTS: "[]" } }, async ({ permission, environment, compaction }) => {
     // One session, its latest primary request on the provider: allowed for any agent.
     await environment()(request("ses_x", "acp"));
     const on = evaluate("ses_x", "build");

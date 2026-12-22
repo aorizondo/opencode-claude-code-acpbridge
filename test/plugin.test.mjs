@@ -81,3 +81,24 @@ test("environment: the unfiltered hook runs before inject and hands the env cwd 
     await cleanup();
   }
 });
+
+test("memory access: the evaluate hook exists only while Claude Code's auto memory is on", async () => {
+  const evaluateHooks = async (options) => {
+    let count = 0;
+    const disposable = () => ({ dispose: async () => {} });
+    const ctx = {
+      options,
+      session: { hook: async () => disposable(), get: async () => ({ location: { directory: "/tmp" } }) },
+      event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
+      permission: { hook: async (name) => { if (name === "evaluate") count++; return disposable(); } },
+      tool: { hook: async () => disposable() },
+    };
+    const cleanup = await ACPPlugin.setup(ctx);
+    await cleanup();
+    return count;
+  };
+  assert.equal(await evaluateHooks({}), 0, "off by default, like the memory itself");
+  assert.equal(await evaluateHooks({ claudeCode: { autoMemory: true } }), 1);
+  assert.equal(await evaluateHooks({ memoryAccess: true }), 1);
+  assert.equal(await evaluateHooks({ claudeCode: { autoMemory: true }, memoryAccess: false }), 0);
+});

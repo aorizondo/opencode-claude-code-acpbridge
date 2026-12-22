@@ -630,8 +630,10 @@ export const ACPPlugin = Plugin.define({
 
     // Claude Code's auto memory (`<configDir>/projects/<slug>/memory/`), reached through
     // OpenCode's tools: allowed without asking for the Claude Code agents (see memory-access.ts).
+    // Only while that memory is on (`claudeCode.autoMemory`): off, nothing of ours writes there.
     const memoryRoot = claudeConfigRoot(opts.claudeCode ?? {}, opts.env);
-    const memory = opts.memoryAccess === false
+    const memoryAccess = opts.memoryAccess ?? opts.claudeCode?.autoMemory === true;
+    const memory = memoryAccess !== true
       ? undefined
       : await ctx.permission.hook("evaluate", (event) => {
           try {

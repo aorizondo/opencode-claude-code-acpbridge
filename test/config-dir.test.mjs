@@ -18,7 +18,7 @@ let seq = 0;
 
 /** The env the agent process is spawned with, as discovery spawns it (dumped by the fake agent). */
 async function spawnedEnv({ claudeCode = {}, env = {}, inherited = {} }) {
-  const keys = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_THINKING_DISPLAY"];
+  const keys = ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_THINKING_DISPLAY", "CLAUDE_CODE_DISABLE_AUTO_MEMORY"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   for (const k of keys) {
     if (inherited[k] === undefined) delete process.env[k];
@@ -82,6 +82,18 @@ test("thinking display: summarized unless the user set it (inherited env or the 
   assert.equal((await spawnedEnv({ env: { CLAUDE_CODE_THINKING_DISPLAY: "omitted" } })).CLAUDE_CODE_THINKING_DISPLAY, "omitted");
   // The plugin's env beats the inherited one, as in the spawn itself.
   assert.equal((await spawnedEnv({ env: { CLAUDE_CODE_THINKING_DISPLAY: "omitted" }, inherited: { CLAUDE_CODE_THINKING_DISPLAY: "summarized" } })).CLAUDE_CODE_THINKING_DISPLAY, "omitted");
+});
+
+test("agent env: Claude Code's auto memory is off unless claudeCode.autoMemory; a value set is the user's", async () => {
+  // Claude Code injects <configDir>/projects/<project>/memory/MEMORY.md into every session, clean brain or not.
+  assert.equal((await spawnedEnv({})).CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+  assert.equal((await spawnedEnv({ claudeCode: { autoMemory: true } })).CLAUDE_CODE_DISABLE_AUTO_MEMORY, null);
+  assert.equal((await spawnedEnv({ env: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "0" } })).CLAUDE_CODE_DISABLE_AUTO_MEMORY, "0");
+  const inherited = await spawnedEnv({ claudeCode: { autoMemory: true }, inherited: { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } });
+  assert.equal(inherited.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+  // The runtime's builder (connect) is the same one.
+  assert.equal(agentEnv({ ctrl: {}, pluginEnv: {}, inherited: {} }).CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+  assert.equal(agentEnv({ ctrl: { autoMemory: true }, pluginEnv: {}, inherited: {} }).CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
 });
 
 test("applyAgentEnvDefaults: sets the default, keeps a set value", () => {

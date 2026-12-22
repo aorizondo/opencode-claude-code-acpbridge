@@ -64,6 +64,12 @@ export interface ClaudeCodeControl {
   nativeSkills?: boolean | string[];
   /** Project memory: load CLAUDE.md/AGENTS.md of the cwd (settingSources "project"). */
   projectMemory?: boolean;
+  /** Claude Code's auto memory: the `MEMORY.md` of `<configDir>/projects/<project>/memory/`, which Claude
+   *  Code injects into every new session whatever the setting sources, and the files Claude keeps there.
+   *  Off by default (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the agent's environment, unless that variable is
+   *  already set); `true` leaves it to Claude Code. Applies to the agent process, so per-agent overrides
+   *  don't change it. */
+  autoMemory?: boolean;
   /** Let skills run shell via the native Bash tool (default off → they orchestrate
    *  through OpenCode's tools instead). */
   skillShell?: boolean;
@@ -312,7 +318,8 @@ export function applyAgentEnvDefaults(env: Record<string, string>): void {
  * builder for all of them, so the bridge's own readers and the spawned agent can't disagree: the inherited
  * env, then the plugin's `env` over it (empty values count as unset, so they never hide an inherited value),
  * `CLAUDE_CODE_EXECUTABLE`, `CLAUDE_CONFIG_DIR` exactly as `claudeConfigDirOf` resolves it (left unset when
- * nothing sets it: the agent then uses `~/.claude` itself), and the defaults.
+ * nothing sets it: the agent then uses `~/.claude` itself), Claude Code's auto memory off unless
+ * `autoMemory`, and the defaults.
  */
 export function agentEnv(opts: {
   ctrl: ClaudeCodeControl;
@@ -329,6 +336,9 @@ export function agentEnv(opts: {
   const configDir = resolveConfigDir(opts.ctrl, opts.pluginEnv, opts.inherited ?? process.env);
   if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
   if (opts.streamCloseTimeoutMs) env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = String(opts.streamCloseTimeoutMs);
+  // Claude Code injects its auto memory into every session even with no setting sources (the clean brain):
+  // off unless asked for. A value set in the environment, either way, is the user's.
+  if (opts.ctrl.autoMemory !== true && !env.CLAUDE_CODE_DISABLE_AUTO_MEMORY) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   applyAgentEnvDefaults(env);
   return env;
 }

@@ -8,6 +8,18 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **Claude Code's auto memory is off by default** (`claudeCode.autoMemory`, default `false`).
+  The clean brain kept one thing from `~/.claude`: Claude Code injects the project's auto memory
+  (`<configDir>/projects/<project>/memory/MEMORY.md`, "user's auto-memory, persists across
+  conversations") into every new session whatever the setting sources and the system prompt mode,
+  so Claude went on reading it and updating those files through OpenCode's tools, which
+  `memoryAccess` allowed without a prompt. The agent now starts with
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` unless that variable is already set, and `memoryAccess`
+  defaults to `claudeCode.autoMemory`. The files already there are left as they are. To keep the
+  previous behaviour: `"claudeCode": { "autoMemory": true }`.
+
 ## [0.18.3] — 2026-12-22
 
 ### Fixed

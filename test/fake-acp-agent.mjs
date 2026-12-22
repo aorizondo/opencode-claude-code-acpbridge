@@ -35,6 +35,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       writeFileSync(process.env.FAKE_ENV_OUT, JSON.stringify({
         CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR ?? null,
         CLAUDE_CODE_THINKING_DISPLAY: process.env.CLAUDE_CODE_THINKING_DISPLAY ?? null,
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY ?? null,
       }));
     }
     const meta = msg.params?._meta?.claudeCode?.options ?? {};
