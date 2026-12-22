@@ -8,6 +8,19 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agents no longer stall after a compaction.** After OpenCode compacts a session, or the bridge
+  compacts one past `autoCompactPct`, Claude Code runs a native `/compact` (1.5–3 min on a 300–400k
+  context). The next turn waited for it with no output at all, so it looked hung and was often
+  cancelled. If the `/compact` passed 3 minutes, the turn went on while the session's output was still
+  hidden: its tool calls never reached OpenCode, and the agent waited forever for them.
+  - The waiting turn now shows a progress line (a reasoning block refreshed every 15 s).
+  - The wait is up to 10 minutes (`claudeCode.compactWaitMs`); past that the `/compact` is cancelled and
+    the turn goes on with its output visible.
+  - Cancelling the waiting turn no longer cancels the compaction.
+  - A cancelled `/compact` is not taken for a finished one.
+
 ## [0.18.0] — 2026-12-21
 
 ### Added

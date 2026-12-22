@@ -97,7 +97,10 @@ const NATIVE_WITH_RESULT = new Set(["Task", "Agent", "WebSearch", "WebFetch", "S
 /** Cap on a native tool result written into the answer (`nativeActivityChars`). */
 const NATIVE_RESULT_CHARS = 2000;
 /** How long the next turn waits for a native /compact still running. */
-const COMPACT_WAIT_MS = 180_000;
+/** Longest wait for a running native `/compact` (see `awaitCompaction`); `claudeCode.compactWaitMs`. */
+const COMPACT_WAIT_MS = 600_000;
+/** How often the compaction progress line is refreshed on the waiting turn's stream. */
+const COMPACT_PROGRESS_MS = 15_000;
 /** Lead-in when another model's compaction summary is caught up into this session. */
 const CHECKPOINT_NOTE =
   "<context_update>\n(The conversation continued in OpenCode with another model and was then compacted. " +
@@ -326,6 +329,8 @@ interface TurnRef {
   t: TurnState | null;
   /** OpenCode cancelled this stream: a turn still being set up must not send its prompt. */
   cancelled?: boolean;
+  /** Called on cancel: ends a wait the turn is in (a running compaction). */
+  onCancel?: () => void;
 }
 
 interface Continuation {
@@ -1002,7 +1007,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // (2) Reuse the live session whenever we can — this is what keeps the cache warm.
     if (t) {
       let drop: string | null = null;
-      if (t.compacting) await this.waitCompacting(t.compacting);
+      if (t.compacting) {
+        await this.awaitCompaction(t, controller, ref);
+        if (ref.cancelled) return;
+      }
       if (t.systemKey !== systemKey) drop = "system prompt changed";
       else if (t.cfgKey !== cfgKey) {
         // Another agent profile (native tools, allowed tools, setting sources…): those are
@@ -1383,7 +1391,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private cancelledBeforePrompt(ref: TurnRef, t: TurnState): boolean {
     if (!ref.cancelled) return false;
     dbg(`stream cancelled before the prompt of ${t.sessionId} went out`);
-    this.abortTurn(t, "stream cancelled before the prompt");
+    // Nothing of this turn reached the agent: a native /compact it may be running goes on.
+    this.abortTurn(t, "stream cancelled before the prompt", { agent: !t.compacting });
     return true;
   }
 
@@ -1606,7 +1615,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private async serveCompaction(
     t: TurnState, controller: StreamController, options: LanguageModelV3CallOptions, ref: TurnRef, mode: string,
   ): Promise<boolean> {
-    if (t.compacting) await this.waitCompacting(t.compacting);
+    if (t.compacting) {
+      await this.awaitCompaction(t, controller, ref);
+      if (ref.cancelled) return true;
+    }
     if (t.inflight || t.pendingTools.size || t.pendingPermissions.size || t.queuedItems.length) return false;
     ref.t = t;
     t.controller = controller;
@@ -1645,7 +1657,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const done = this.conn
       .prompt({ sessionId: t.sessionId, prompt: [{ type: "text", text: "/compact" }] })
       .then(
-        () => {
+        (resp: any) => {
+          // Cancelled (a turn could not wait any longer): nothing was compacted.
+          if (resp?.stopReason === "cancelled") { dbg(`native /compact of ${t.sessionId} cancelled`); return; }
           // The agent's own compaction: the summary replaces what it held of the instructions.
           this.forgetSystem(t);
           if (gen === t.gen) t.adoptCheckpoint = true;
@@ -1832,11 +1846,63 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** Wait (bounded) for a hidden /compact; the timer is cleared and unref'd so a finished
-   *  compaction never leaves a 3-minute handle keeping the process alive. */
-  private async waitCompacting(p: Promise<unknown>) {
+   *  compaction never leaves a long handle keeping the process alive. True when it settled;
+   *  a cancel of the waiting stream (`ref`) ends the wait early. */
+  private async waitCompacting(p: Promise<unknown>, ms = this.compactWaitMs(), ref?: TurnRef): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([p, new Promise<void>((r) => { timer = setTimeout(r, COMPACT_WAIT_MS); timer.unref?.(); })]);
+    let settled = false;
+    const done = p.then(() => { settled = true; }, () => { settled = true; });
+    const cancelled = ref ? new Promise<void>((r) => { ref.onCancel = r; if (ref.cancelled) r(); }) : null;
+    await Promise.race([done, new Promise<void>((r) => { timer = setTimeout(r, ms); timer.unref?.(); }), ...(cancelled ? [cancelled] : [])]);
     clearTimeout(timer);
+    if (ref) ref.onCancel = undefined;
+    return settled;
+  }
+
+  private compactWaitMs(): number {
+    const ms = this.config.claudeCode?.compactWaitMs;
+    return typeof ms === "number" && ms > 0 ? ms : COMPACT_WAIT_MS;
+  }
+
+  /** A turn arriving while the session runs its native /compact (after OpenCode's compaction, or
+   *  the bridge's own past `autoCompactPct`) waits for it — a large context takes minutes — and
+   *  shows that on its stream as a progress line, refreshed while it lasts: a silent wait read as
+   *  a hung agent (and the turn got cancelled). Past `compactWaitMs` the compaction is cancelled:
+   *  the session's output is hidden while it runs, so a turn sent then had its tool calls hidden
+   *  too, and the agent waited forever for tools OpenCode never saw. */
+  private async awaitCompaction(t: TurnState, controller: StreamController, ref: TurnRef): Promise<void> {
+    const compacting = t.compacting;
+    if (!compacting) return;
+    const id = `compact${++this.idSeq}`;
+    const started = Date.now();
+    const show = (part: LanguageModelV3StreamPart) => {
+      this.trackOwnText(t, part);
+      try { controller.enqueue(part); } catch { /* cancelled */ }
+    };
+    show({ type: "reasoning-start", id });
+    show({ type: "reasoning-delta", id, delta: "Claude Code is compacting this conversation's context (a large session takes a few minutes)…" });
+    const progress = setInterval(() => {
+      show({ type: "reasoning-delta", id, delta: ` ${Math.round((Date.now() - started) / 1000)}s` });
+    }, COMPACT_PROGRESS_MS);
+    progress.unref?.();
+    let settled = false;
+    let stopped = false;
+    try {
+      settled = await this.waitCompacting(compacting, this.compactWaitMs(), ref);
+      if (!settled && !ref.cancelled) {
+        stopped = true;
+        note(`session ${t.sessionId}: native /compact still running after ${Math.round(this.compactWaitMs() / 1000)}s — cancelled so the turn can go on`);
+        try { await this.conn.cancel({ sessionId: t.sessionId }); } catch { /* gone: the turn reports it */ }
+        settled = await this.waitCompacting(compacting, 10_000);
+        // Whatever the agent does with it now, this turn's output must reach OpenCode.
+        t.hidden = false;
+        if (t.compacting === compacting) t.compacting = null;
+      }
+    } finally {
+      clearInterval(progress);
+      show({ type: "reasoning-delta", id, delta: stopped ? " — taking too long, cancelled; the conversation goes on uncompacted." : settled ? " — done." : "" });
+      show({ type: "reasoning-end", id });
+    }
   }
 
   /** Wait (bounded) for the running prompt to settle — e.g. after a cancel. */
@@ -1850,10 +1916,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
 
   /** Stop the current turn for good: cancel it agent-side, unblock everything it waits
    *  on (deferred tool calls, bridged permissions) and drop what it still produces. */
-  private abortTurn(t: TurnState, why: string) {
+  private abortTurn(t: TurnState, why: string, opts: { agent?: boolean } = {}) {
     dbg(`abort turn of ${t.sessionId} (${why})`);
     t.aborted = true;
-    try { this.connection?.cancel?.({ sessionId: t.sessionId }); } catch { /* ignore */ }
+    if (opts.agent !== false) {
+      try { this.connection?.cancel?.({ sessionId: t.sessionId }); } catch { /* ignore */ }
+    }
     for (const id of t.pendingTools) t.host.rejectToolCall(id, "Tool execution interrupted by the user");
     t.pendingTools.clear();
     this.drainPermissions(t);
@@ -2686,9 +2754,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // Marked even before the turn has a state: a setup still opening the session checks it
     // before sending the prompt (see `cancelledBeforePrompt`).
     ref.cancelled = true;
+    ref.onCancel?.();
     const t = ref.t;
     if (!t) return;
-    this.abortTurn(t, "stream cancelled");
+    // Waiting for a native /compact (no prompt of this turn out yet): the compaction goes on.
+    this.abortTurn(t, "stream cancelled", { agent: !t.compacting });
   }
 
   private sweeper: ReturnType<typeof setInterval> | null = null;

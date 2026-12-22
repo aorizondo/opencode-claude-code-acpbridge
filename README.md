@@ -353,6 +353,7 @@ the provider.
 | `toolBatchMs` | `number` | `40` | How long a read-only call waits for parallel siblings before the step is closed. |
 | `autoCompactPct` | `number` | `75` | Sets `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. Claude compacts its own session at 75 % of the context, before OpenCode's threshold, so OpenCode's compaction rarely runs. `0` keeps Claude Code's default. |
 | `selfCompact` | `boolean` | `true` | If Claude Code didn't compact on its own once the context passed `autoCompactPct`, the bridge runs a hidden `/compact` at the end of the turn. `false` turns that off. |
+| `compactWaitMs` | `number` | `600000` (10 min) | A turn that arrives while that `/compact` (or the one after an OpenCode compaction) still runs waits for it, showing its progress as a reasoning line. A large session takes minutes to compact. Past this time the `/compact` is cancelled and the turn goes on. |
 | `nativeActivity` | `"text"\|"off"` | `"text"` | Native tools (Task/Agent, WebSearch, Skill, NotebookEdit…) leave a `⚙ …` line in the answer, with the result of Task / WebSearch / Skill. That way it stays in OpenCode's history, and any model that continues the session sees it. |
 | `nativeActivityChars` | `number` | `2000` | Cap on the native result written into that line. |
 | `smartRevert` | `boolean` | `true` | On a revert, forks the Claude session right before the reverted message (`resumeSessionAt`, located in its transcript) instead of starting a new session with a replay. If that isn't possible, it falls back to the replay. |

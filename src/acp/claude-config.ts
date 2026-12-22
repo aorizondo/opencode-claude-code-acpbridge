@@ -171,6 +171,9 @@ export interface ClaudeCodeControl {
    * leaves Claude Code's default.
    */
   autoCompactPct?: number;
+  /** How long a turn waits for a running native `/compact` (shown as progress) before cancelling
+   *  it so the turn can go on. Default 600000 (10 min): a large session takes minutes to compact. */
+  compactWaitMs?: number;
   /**
    * Native tool activity (Task/Agent, WebSearch, Skill, NotebookEdit…) written into the
    * answer as short text blocks, so it stays in OpenCode's history for any model that
