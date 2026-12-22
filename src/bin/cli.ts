@@ -14,10 +14,10 @@ import { detectClaudeExecutable } from "../provider/factory.js";
 const DIR = join(homedir(), ".acp-model-provider");
 
 async function sync(command?: string): Promise<void> {
-  for (const f of ["discovery.json", "models-dev.json"]) {
+  for (const f of ["discovery.json", "models-dev.json", "custom-agents.json"]) {
     try { rmSync(join(DIR, f)); } catch { /* not present */ }
   }
-  process.stdout.write("Cleared discovery + catalog caches (next OpenCode start re-discovers).\n");
+  process.stdout.write("Cleared the discovery, catalog and custom-agents caches (next OpenCode start re-discovers).\n");
 
   command = command || process.env.ACP_COMMAND;
   if (!command) {
@@ -27,7 +27,8 @@ async function sync(command?: string): Promise<void> {
 
   const claudeExecutable = process.env.CLAUDE_CODE_EXECUTABLE || detectClaudeExecutable();
   process.stdout.write(`Discovering from "${command}"…\n`);
-  const d = await discoverAgent({ command, claudeExecutable, claudeCode: { configDir: "isolated" } });
+  // The plugin's own default: Claude Code's config dir (`CLAUDE_CONFIG_DIR` or ~/.claude).
+  const d = await discoverAgent({ command, claudeExecutable, claudeCode: {} });
   const catalog = await loadAnthropicCatalog();
   const models = buildModels(d.models, d.promptCaps, catalog);
 

@@ -15,7 +15,7 @@ async function run(label, verdict) {
   let permCalls = 0;
   const model = createACPModelProvider({
     command: "claude-agent-acp",
-    claudeExecutable: "/home/antonio/.local/bin/claude",
+    // `claude` is found on the PATH (or set CLAUDE_CODE_EXECUTABLE).
     claudeCode: { tools: ["Write"], mode: "default" }, // Write nativo + pide permiso
   }).languageModel("default");
 

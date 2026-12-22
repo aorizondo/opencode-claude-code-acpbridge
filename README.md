@@ -142,8 +142,8 @@ the plugin also adds the `claude` and `claude-plan` agents. Check from a termina
 
 - **Discovery is cached for 1 hour** in `~/.acp-model-provider/`. Only the first start (or the
   first after the cache expires) pays the 3–5 s it takes to start the agent. Force a refresh
-  with `npx opencode-claude-code-acpbridge sync claude-agent-acp`, which clears the discovery
-  and models.dev caches.
+  with `npx opencode-claude-code-acpbridge sync claude-agent-acp`, which clears the discovery,
+  models.dev and custom-agents caches.
 - **Metadata** comes from the same catalogue OpenCode uses, `~/.cache/opencode/models.json`,
   falling back to `https://models.dev/api.json`. Costs are informational.
 - **Your own provider entry wins.** If you already declare a provider with the same id
@@ -315,7 +315,7 @@ the provider.
 | `nativeTools` | `string[]` | — | Native Claude tools that OpenCode doesn't cover, added to `tools`. The `claude` / `claude-plan` agents (`preset`) use `["NotebookEdit", "ExitPlanMode", "WebSearch"]`. `ExitPlanMode` is what lets a plan session *leave* plan mode. |
 | `resourceSearch` | `boolean` | — | Enables `ListMcpResources` / `ReadMcpResource`. |
 | `nativeSubagents` | `boolean \| Record` | — | Native subagents (`Task`). `true` adds a `general` subagent that works through OpenCode's tools; a `Record` defines your own. |
-| `nativeSkills` | `boolean \| string[]` | — | Claude Code skills (adds the `Skill` tool). `true` loads `~/.claude/skills` and `~/.claude/agents` (`settingSources: "user"`) with your hooks disabled. A `string[]` preloads only those skills. |
+| `nativeSkills` | `boolean \| string[]` | — | Claude Code skills (adds the `Skill` tool). `true` loads `~/.claude/skills` and `~/.claude/agents` (`settingSources: "user"`) with your hooks disabled. A `string[]` loads them the same way but enables only the listed skills (the others are hidden from Claude and refused). |
 | `skillShell` | `boolean` | `false` | Lets skills use the native `Bash`. By default they work through OpenCode's tools. |
 | `projectMemory` | `boolean` | — | Loads the project's `CLAUDE.md` / `AGENTS.md` (`settingSources: "project"`). |
 | `agents`, `hooks`, `mcpServers`, `plugins`, `systemPrompt` | — | — | Inject your own subagents, hooks, MCP servers, plugins or an advanced system prompt. |
@@ -329,7 +329,7 @@ the provider.
 | `fallbackModel` | `string` | — | Model to use if the primary one fails. |
 | `effort` | `"low"\|"medium"\|"high"\|"xhigh"\|"max"` | agent's default | Reasoning effort. The `#effort` model variants set it too. |
 | `thinking` | `{type:"adaptive"\|"enabled"\|"disabled", display?:"summarized"\|"omitted", budgetTokens?}` | `{type:"adaptive", display:"summarized"}` | Thinking config. Adaptive is the only mode on Opus 4.7+ and the 5.x models (`type:"enabled"` with `budgetTokens` is rejected there), and the default `display:"summarized"` shows Claude's **reasoning block** in OpenCode (those models default to `"omitted"`). `display:"omitted"` or `type:"disabled"` hides it. The agent process also gets `CLAUDE_CODE_THINKING_DISPLAY=summarized` unless your environment or the plugin's `env` sets it. |
-| `maxThinkingTokens` | `number` | — | Deprecated, use `thinking`. |
+| `maxThinkingTokens` | `number` | — | Deprecated, use `thinking`. Applies only when `thinking` isn't set (the default `thinking` is then left out); Opus 4.7+ and the 5.x models reject a fixed budget. |
 
 **Limits, mode and system prompt**
 
@@ -743,6 +743,7 @@ per turn decision.
 | `ACP_DEBUG=1` | Debug lines too, on stderr and in the file. |
 | `ACP_LOG=0` | No log file. |
 | `ACP_LOG_DIR=<dir>` | Log file location. |
+| `ACP_LOG_DAYS=<n>` | Days of daily log files kept (default 14); older ones are removed when the provider starts logging. |
 | `ACP_RECORD=<dir>` | Records every prompt exactly as OpenCode builds it, plus the decision taken. Use it to report history-sync problems. `node scripts/sanitize-recording.mjs <recording> <output> <cwd>` anonymises a recording into a test fixture. |
 
 | Symptom | Cause / fix |

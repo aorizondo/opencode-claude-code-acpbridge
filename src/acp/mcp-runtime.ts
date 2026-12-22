@@ -170,10 +170,15 @@ async function handle(msg: any) {
     case "notifications/cancelled": {
       // The agent gave up on a call (interrupt): tell the host so a call still queued
       // for OpenCode is dropped instead of being run for nobody.
-      const hostId = callIds.get(msg.params?.requestId);
+      const requestId = msg.params?.requestId;
+      const hostId = callIds.get(requestId);
       if (hostId !== undefined && host && !host.destroyed) {
         host.write(JSON.stringify({ method: "cancelCall", params: { id: hostId } }) + "\n");
       }
+      // The host never answers a cancelled call (nor must we, per MCP): forget it here too, or
+      // every interrupt left a pending entry behind for the life of the runtime.
+      if (hostId !== undefined) hostPending.delete(hostId);
+      callIds.delete(requestId);
       return;
     }
     case "ping":

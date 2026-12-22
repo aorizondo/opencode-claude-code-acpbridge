@@ -108,13 +108,26 @@ export interface ACPModelProvider {
   imageModel(): never;
 }
 
+/** `claude` on the PATH, looked up once per process: `execSync` blocks the event loop, and the
+ *  factory runs for every provider instance OpenCode builds (one per distinct model settings). */
+let detectedClaude: { path: string | undefined } | undefined;
 export function detectClaudeExecutable(): string | undefined {
+  if (detectedClaude) return detectedClaude.path;
+  let path: string | undefined;
   try {
-    const p = execSync("command -v claude", { encoding: "utf8" }).trim();
-    return p || undefined;
+    path = execSync("command -v claude", { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || undefined;
   } catch {
-    return undefined;
+    path = undefined;
   }
+  detectedClaude = { path };
+  return path;
+}
+
+/** A positive number from an env var, or undefined (an unparsable value must not become NaN). */
+function envNumber(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
 /** Orchestrators by agent config (see `createACPModelProvider`). */
@@ -130,7 +143,7 @@ function resolveOrchestratorConfig(opts: ACPModelProviderOptions): Omit<ACPModel
 
   const streamCloseTimeoutMs =
     opts.streamCloseTimeoutMs ??
-    (process.env.ACP_STREAM_CLOSE_TIMEOUT_MS ? Number(process.env.ACP_STREAM_CLOSE_TIMEOUT_MS) : undefined) ??
+    envNumber(process.env.ACP_STREAM_CLOSE_TIMEOUT_MS) ??
     600_000;
 
   const claudeExecutable =
@@ -153,16 +166,16 @@ function resolveOrchestratorConfig(opts: ACPModelProviderOptions): Omit<ACPModel
  * Create an ACP model provider for **OpenCode** ("OpenCode orquesta" — the agent
  * reasons, OpenCode executes the tools). OpenCode auto-discovers this function.
  *
+ * Normally the plugin registers it (see the README); declaring it by hand is only for unusual
+ * setups — `examples/07-manual-provider.jsonc` has the OpenCode V2 shape.
+ *
  * @example
  * ```jsonc
- * // .opencode/opencode.json
+ * // opencode.json (OpenCode V2)
  * {
- *   "provider": { "acp": {
- *     "npm": "opencode-claude-code-acpbridge",
- *     "options": { "command": "claude-agent-acp" },
- *     "models": { "claude-code": { "id": "claude-code", "tool_call": true, "reasoning": true } }
- *   }},
- *   "plugin": ["opencode-claude-code-acpbridge"]
+ *   "plugins": [
+ *     { "package": "opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }
+ *   ]
  * }
  * ```
  */

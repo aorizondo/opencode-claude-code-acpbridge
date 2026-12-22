@@ -90,6 +90,23 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
   - Ephemeral agents (discovery, import) close their session before being stopped.
   - Model ids that merely contain "1m" are no longer taken for 1M variants.
   - Memory access no longer treats `<configDir>/projects/../memory` as a project's memory.
+- **`nativeSkills` as a list now works.** The list went into Claude Code's `settings` as `skills`, which is
+  not a setting Claude Code knows, so it did nothing (the `Skill` tool came with no skills). It now loads
+  your skills like `true` (hooks off) and enables only the listed ones through the SDK's `skills` option.
+- **ACP layer and packaging.**
+  - `maxThinkingTokens` is honoured when `thinking` isn't set; the default `thinking` overrode it.
+  - The isolated config dir links the credentials of `CLAUDE_CONFIG_DIR` when that is set, not
+    always `~/.claude`.
+  - When the agent's MCP runtime goes away, its pending tool calls end like a cancel instead of
+    waiting forever.
+  - A cancelled call no longer leaves an entry behind in the runtime.
+  - Stopping a session releases a pending tool-list refresh at once.
+  - `npx opencode-claude-code-acpbridge sync` runs without OpenCode's `@opencode/plugin`, clears the
+    custom-agents cache too, and discovers with the same config dir as the plugin.
+  - Daily logs are kept 14 days (`ACP_LOG_DAYS`) and their lines stay in order.
+  - `ACP_STREAM_CLOSE_TIMEOUT_MS` that isn't a number falls back to the default instead of
+    disabling it.
+  - `claude` is looked up on the PATH once per process.
 - **Models announce their real context window.** The window came from models.dev, which doesn't
   know the account: `acp/haiku` was announced with 200k while Claude Code runs it with 1M, so
   OpenCode's usage meter and compaction were off. The window Claude Code reports at the end of each

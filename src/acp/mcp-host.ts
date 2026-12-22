@@ -42,8 +42,8 @@ export class McpHost {
   private handler: ToolCallHandler | null = null;
   private cancelHandler: CancelHandler | null = null;
   private counter = 0;
-  /** Callers of `notifyToolsChanged` waiting for the runtime to re-fetch the list. */
-  private readonly fetchWaiters = new Set<() => void>();
+  /** Callers of `notifyToolsChanged` waiting for the runtime to re-fetch the list (true = fetched). */
+  private readonly fetchWaiters = new Set<(fetched: boolean) => void>();
 
   /** `idPrefix` scopes minted toolCallIds to THIS host instance. It MUST be unique per
    *  host (a fresh host is created on every ACP session reset), otherwise the per-host
@@ -56,17 +56,17 @@ export class McpHost {
     this.tools = tools;
   }
 
-  /** Push an MCP `tools/list_changed` notification to the connected runtime so the
-   *  agent re-fetches the tool list. Lets a tool-set change be applied to a LIVE
-   *  session instead of forcing a fresh one (which would replay the whole history
-   *  and throw away Claude's prompt cache). Resolves once the agent has fetched the
-   *  list (true), or after `timeoutMs` (false), so the caller can hold its prompt or
-   *  its tool results until the agent knows the new tools. False at once with no runtime. */
   /** A runtime is connected: a `toolsChanged` push can reach the agent. */
   get hasRuntime(): boolean {
     return this.sockets.size > 0;
   }
 
+  /** Push an MCP `tools/list_changed` notification to the connected runtime so the
+   *  agent re-fetches the tool list. Lets a tool-set change be applied to a LIVE
+   *  session instead of forcing a fresh one (which would replay the whole history
+   *  and throw away Claude's prompt cache). Resolves once the agent has fetched the
+   *  list (true), or after `timeoutMs` or a `stop()` (false), so the caller can hold its
+   *  prompt or its tool results until the agent knows the new tools. False at once with no runtime. */
   notifyToolsChanged(timeoutMs = 3000): Promise<boolean> {
     hdbg(`tools changed (${this.tools.length}) → notifying ${this.sockets.size} runtime(s)`);
     if (!this.hasRuntime) return Promise.resolve(false);
@@ -76,10 +76,10 @@ export class McpHost {
         resolve(false);
       }, timeoutMs);
       timer.unref?.();
-      const done = () => {
+      const done = (ok: boolean) => {
         clearTimeout(timer);
         this.fetchWaiters.delete(done);
-        resolve(true);
+        resolve(ok);
       };
       this.fetchWaiters.add(done);
     });
@@ -127,6 +127,7 @@ export class McpHost {
     const p = this.pending.get(toolCallId);
     if (!p) return false;
     this.pending.delete(toolCallId);
+    if (p.socket.destroyed) return false; // nobody left to deliver it to
     this.send(p.socket, { id: p.runtimeId, result });
     return true;
   }
@@ -135,6 +136,7 @@ export class McpHost {
     const p = this.pending.get(toolCallId);
     if (!p) return false;
     this.pending.delete(toolCallId);
+    if (p.socket.destroyed) return false;
     this.send(p.socket, { id: p.runtimeId, error: message });
     return true;
   }
@@ -147,6 +149,8 @@ export class McpHost {
     for (const s of this.sockets) s.destroy();
     this.sockets.clear();
     this.pending.clear();
+    // A caller waiting for a re-fetch would otherwise wait out its whole timeout.
+    for (const done of [...this.fetchWaiters]) done(false);
     this.server?.close();
     this.server = null;
   }
@@ -161,7 +165,16 @@ export class McpHost {
       buf = lines.pop() ?? "";
       for (const line of lines) this.handleLine(socket, line);
     });
-    const drop = () => this.sockets.delete(socket);
+    // The runtime went away (it died, or reconnects on a new socket): its calls can no longer be
+    // answered on this socket, so they end like an agent-side cancel instead of staying pending.
+    const drop = () => {
+      if (!this.sockets.delete(socket)) return;
+      for (const [toolCallId, p] of [...this.pending]) {
+        if (p.socket !== socket) continue;
+        this.pending.delete(toolCallId);
+        this.cancelHandler?.(toolCallId);
+      }
+    };
     socket.on("close", drop);
     socket.on("error", drop);
   }
@@ -177,7 +190,7 @@ export class McpHost {
     if (msg.method === "getTools") {
       hdbg(`runtime → getTools (serving ${this.tools.length} tools)`);
       // The agent fetched the list it was told to fetch: a caller waiting for that can go on.
-      for (const done of [...this.fetchWaiters]) done();
+      for (const done of [...this.fetchWaiters]) done(true);
       this.send(socket, { id: msg.id, result: this.tools });
     } else if (msg.method === "callTool") {
       const toolCallId = `${this.idPrefix}${++this.counter}`;

@@ -45,9 +45,9 @@ export interface ClaudeCodeControl {
    * account's connectors as extra tools. Set `false` to let those connectors through.
    */
   strictMcpConfig?: boolean;
-  /** Auto-approved tools (no `requestPermission`). With the permission bridge on
-   *  (mode ≠ bypassPermissions) set `["mcp__opencode"]` so OpenCode's own tools
-   *  don't double-prompt — only NATIVE tools get bridged to OpenCode's `ask`. */
+  /** Auto-approved tools (no `requestPermission`). Default `["mcp__host"]`: OpenCode's own tools
+   *  (served by the bridge's MCP server `host`) don't double-prompt — only NATIVE tools get
+   *  bridged to OpenCode's `ask`. */
   allowedTools?: string[];
 
   // ---- native Claude Code ecosystem (composes tools/settingSources/agents) ----
@@ -58,8 +58,9 @@ export interface ClaudeCodeControl {
   /** Native subagents (`Task`): `true` adds a general subagent that delegates to
    *  OpenCode's tools; a `Record` provides custom AgentDefinitions (merged into `agents`). */
   nativeSubagents?: boolean | Record<string, unknown>;
-  /** Claude Code skills: `true` loads `~/.claude/skills` (settingSources "user", higher
-   *  billing risk); `string[]` preloads only those (settings.skills, safer). Adds `Skill`. */
+  /** Claude Code skills (adds `Skill`): `true` loads your skills (settingSources "user", hooks
+   *  disabled; higher billing risk); a `string[]` loads them the same way but enables only the
+   *  listed ones (the SDK's `skills` option: the others are hidden from the model and refused). */
   nativeSkills?: boolean | string[];
   /** Project memory: load CLAUDE.md/AGENTS.md of the cwd (settingSources "project"). */
   projectMemory?: boolean;
@@ -72,7 +73,7 @@ export interface ClaudeCodeControl {
   model?: string;
   /** Fallback model if the primary one fails. */
   fallbackModel?: string;
-  /** Cognitive effort level. Default `"high"` (Opus 4.6+). */
+  /** Cognitive effort level. Unset = the agent's own default for the model. */
   effort?: ClaudeEffort;
   /**
    * Thinking/reasoning config. Default `{type:"adaptive", display:"summarized"}`
@@ -84,7 +85,9 @@ export interface ClaudeCodeControl {
    * `display:"omitted"` to hide it; `{type:"enabled"}` forces thinking where supported.
    */
   thinking?: ClaudeThinking;
-  /** @deprecated Use `thinking`. Max thinking tokens. */
+  /** @deprecated Use `thinking`. Max thinking tokens; applies only when `thinking` is not set
+   *  (then the default adaptive `thinking` is left out, since the SDK prefers `thinking`). Opus 4.7+
+   *  and the 5.x models reject a fixed budget. */
   maxThinkingTokens?: number;
 
   // ---- execution limits & mode ----
@@ -191,7 +194,6 @@ export interface ClaudeCodeControl {
   smartRevertFork?: "auto" | "cursor" | "resumeSessionAt";
   /** Live conversations kept open (each is a Claude Code process). Default 6. */
   maxLiveSessions?: number;
-  /** Idle ms before a resumable session is closed (resumed on the next message). Default 15 min. */
   /** Compact the session from the bridge when Claude Code didn't at `autoCompactPct`
    *  (forks ignore the override). Default true. */
   selfCompact?: boolean;
@@ -200,6 +202,7 @@ export interface ClaudeCodeControl {
   splitReplay?: boolean;
   /** Smallest replay (chars) that is split (default 20000). */
   splitReplayMinChars?: number;
+  /** Idle ms before a resumable session is closed (resumed on the next message). Default 15 min. */
   idleSessionTtlMs?: number;
   /** Same for OpenCode subagent sessions. Default 2 min. */
   childSessionTtlMs?: number;
@@ -218,10 +221,11 @@ export interface ClaudeCodeControl {
 
 const ISOLATED_BASE = join(homedir(), ".acp-model-provider", "claude-config");
 
-/** Create an isolated config dir with linked credentials (auth, no user ecosystem). */
-export function prepareIsolatedConfigDir(dir: string = ISOLATED_BASE): string {
+/** Create an isolated config dir with linked credentials (auth, no user ecosystem). The
+ *  credentials come from the user's own config dir: `CLAUDE_CONFIG_DIR` when set, else `~/.claude`. */
+export function prepareIsolatedConfigDir(dir: string = ISOLATED_BASE, sourceDir: string = join(homedir(), ".claude")): string {
   mkdirSync(dir, { recursive: true });
-  const cred = join(homedir(), ".claude", ".credentials.json");
+  const cred = join(sourceDir, ".credentials.json");
   const linked = join(dir, ".credentials.json");
   if (!existsSync(cred)) return dir;
   // `linked` debe ser un symlink a las credenciales VIVAS. El agente puede refrescar
@@ -251,9 +255,16 @@ export function prepareIsolatedConfigDir(dir: string = ISOLATED_BASE): string {
  *  Inheriting is what makes an OpenCode-started conversation resumable with
  *  `claude --resume`, and it also sidesteps the credential-symlink desync that
  *  the isolated dir needs to work around. */
-export function resolveConfigDir(ctrl: ClaudeCodeControl): string | undefined {
+export function resolveConfigDir(
+  ctrl: ClaudeCodeControl,
+  pluginEnv?: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined> = process.env,
+): string | undefined {
   if (ctrl.configDir === undefined || ctrl.configDir === false) return undefined;
-  if (ctrl.configDir === "isolated") return prepareIsolatedConfigDir();
+  if (ctrl.configDir === "isolated") {
+    const own = nonEmpty(pluginEnv?.CLAUDE_CONFIG_DIR) || nonEmpty(inherited.CLAUDE_CONFIG_DIR) || join(homedir(), ".claude");
+    return prepareIsolatedConfigDir(ISOLATED_BASE, own);
+  }
   return ctrl.configDir;
 }
 
@@ -271,7 +282,7 @@ export function claudeConfigDirOf(
   pluginEnv?: Record<string, string | undefined>,
   inherited: Record<string, string | undefined> = process.env,
 ): string {
-  return resolveConfigDir(ctrl) || nonEmpty(pluginEnv?.CLAUDE_CONFIG_DIR) || nonEmpty(inherited.CLAUDE_CONFIG_DIR) || join(homedir(), ".claude");
+  return resolveConfigDir(ctrl, pluginEnv, inherited) || nonEmpty(pluginEnv?.CLAUDE_CONFIG_DIR) || nonEmpty(inherited.CLAUDE_CONFIG_DIR) || join(homedir(), ".claude");
 }
 
 /**
@@ -309,7 +320,7 @@ export function agentEnv(opts: {
     for (const [key, value] of Object.entries(source)) if (value) env[key] = value;
   }
   if (opts.claudeExecutable) env.CLAUDE_CODE_EXECUTABLE = opts.claudeExecutable;
-  const configDir = resolveConfigDir(opts.ctrl);
+  const configDir = resolveConfigDir(opts.ctrl, opts.pluginEnv, opts.inherited ?? process.env);
   if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
   if (opts.streamCloseTimeoutMs) env.CLAUDE_CODE_STREAM_CLOSE_TIMEOUT = String(opts.streamCloseTimeoutMs);
   applyAgentEnvDefaults(env);
@@ -338,6 +349,7 @@ export function buildClaudeCodeOptions(ctrl: ClaudeCodeControl): Record<string, 
   const toolSet = new Set<string>(ctrl.nativeTools ?? []);
   const sourceSet = new Set<"user" | "project" | "local">();
   let settings: Record<string, unknown> | undefined;
+  let skillList: string[] | undefined;
   let agents = ctrl.agents ? { ...ctrl.agents } : undefined;
 
   if (ctrl.resourceSearch) { toolSet.add("ListMcpResources"); toolSet.add("ReadMcpResource"); }
@@ -350,14 +362,13 @@ export function buildClaudeCodeOptions(ctrl: ClaudeCodeControl): Record<string, 
   if (ctrl.nativeSkills) {
     toolSet.add("Skill");
     if (ctrl.skillShell) toolSet.add("Bash"); // shell skills need the native Bash tool
-    if (Array.isArray(ctrl.nativeSkills)) {
-      settings = { ...(settings ?? {}), skills: ctrl.nativeSkills }; // preload only these
-    } else {
-      // Load ~/.claude/skills (and agents) but DISABLE the user's hooks — keeps the
-      // skills' power without letting arbitrary lifecycle hooks "break" anything.
-      sourceSet.add("user");
-      settings = { ...(settings ?? {}), disableAllHooks: true };
-    }
+    // Load ~/.claude/skills (and agents) but DISABLE the user's hooks — keeps the
+    // skills' power without letting arbitrary lifecycle hooks "break" anything.
+    sourceSet.add("user");
+    settings = { ...(settings ?? {}), disableAllHooks: true };
+    // A list enables only those skills: the SDK's own `skills` option (a `skills` key inside
+    // `settings` is not a setting Claude Code knows, so the list used to do nothing).
+    if (Array.isArray(ctrl.nativeSkills)) skillList = ctrl.nativeSkills;
   }
   if (ctrl.projectMemory) sourceSet.add("project");
   // No compaction while idle: Claude Code runs it as a turn of its own that no prompt
@@ -383,8 +394,11 @@ export function buildClaudeCodeOptions(ctrl: ClaudeCodeControl): Record<string, 
   // Default to summarized adaptive thinking: adaptive is the only mode on Opus 4.7+ and
   // the 5.x models (`enabled` + budgetTokens is rejected there), and they omit the
   // reasoning block unless `display` is "summarized".
-  set("thinking", ctrl.thinking ?? { type: "adaptive", display: "summarized" });
+  // An explicit (deprecated) `maxThinkingTokens` without `thinking` is honoured: the SDK ignores it
+  // whenever `thinking` is set, so the default is left out then.
+  set("thinking", ctrl.thinking ?? (ctrl.maxThinkingTokens === undefined ? { type: "adaptive", display: "summarized" } : undefined));
   set("maxThinkingTokens", ctrl.maxThinkingTokens);
+  set("skills", skillList);
   set("maxTurns", ctrl.maxTurns);
   set("maxBudgetUsd", ctrl.maxBudgetUsd);
   set("permissionMode", ctrl.permissionMode);

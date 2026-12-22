@@ -11,7 +11,7 @@ const { titleFrom, titleSource } = await import("../dist/plugin/index.js");
 const { insideMemory } = await import("../dist/plugin/memory-access.js");
 const { setLink, getLink } = await import("../dist/plugin/sessions.js");
 const { writeCacheEntry, readCacheEntry, updateCacheEntry } = await import("../dist/plugin/cache.js");
-const { buildModelsInfo } = await import("../dist/plugin/catalog.js");
+const { buildModelsInfo } = await import("../dist/plugin/catalog-info.js");
 const { renderRestart } = await import("../dist/plugin/restart-command.js");
 
 const asUser = (text) => [{ role: "user", content: [{ type: "text", text }] }];

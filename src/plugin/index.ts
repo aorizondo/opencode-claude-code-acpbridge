@@ -3,7 +3,8 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
 import { discoverAgent, type DiscoveredAgent } from "./discover.js";
-import { loadAnthropicCatalog, buildModelsInfo } from "./catalog.js";
+import { loadAnthropicCatalog } from "./catalog.js";
+import { buildModelsInfo } from "./catalog-info.js";
 import { readCacheKeyed, readCacheEntry, readCacheKeyedStale, readCacheEntryStale, writeCache, writeCacheEntry, updateCacheEntry } from "./cache.js";
 import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
@@ -124,7 +125,7 @@ function providerOptions(opts: Record<string, any>): Record<string, any> {
 const NATIVE_BASE: Record<string, any> = {
   allowedTools: ["mcp__host"], // host tools don't double-prompt (it owns them)
   // Common native tools are covered by OpenCode → disable them so the agent doesn't try
-  // (and "approve") a native Bash/Write/… it can't actually run; it uses mcp__opencode__* instead.
+  // (and "approve") a native Bash/Write/… it can't actually run; it uses mcp__host__* (OpenCode's tools) instead.
   // Native Read too: what it reads never reaches OpenCode's history, so after a switch to
   // another model that content is gone. OpenCode V2's `read` handles images/PDF itself.
   disallowedTools: ["Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "WebFetch", "TodoWrite"],
@@ -191,10 +192,10 @@ function modelRef(value: any, providerID: string, variant?: string) {
  *                 "options": { "command": "claude-agent-acp" } }]
  *
  * It discovers the agent's models (cached), pulls their metadata from models.dev,
- * registers the `acp` provider with the populated `Model.Info[]`, injects one
- * `claude-<mode>` agent per Claude Code session mode, pairs the provider's models
- * with those agents, and bridges every per-request value (session link, agent
- * options) through the `context` hook.
+ * registers the `acp` provider with the populated `Model.Info[]`, injects the
+ * `claude` and `claude-plan` agents in `preset` mode (and pairs the provider's models
+ * with them), imports your Claude Code agents as subagents, and bridges every
+ * per-request value (session link, agent options) through the `context` hook.
  */
 /** ¿Está la tool `question` en el set de tools del agente? Soporta array / Set /
  *  Record (según cómo OpenCode lo haya convertido); sin info se asume que sí

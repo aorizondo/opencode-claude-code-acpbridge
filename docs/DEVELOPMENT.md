@@ -281,7 +281,7 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
 - `bin/cli.ts`: the `sync` command (`npx opencode-claude-code-acpbridge sync claude-agent-acp`).
 - `log.ts`: the shared logger.
   - Daily file log in `~/.acp-model-provider/logs/acp-YYYYMMDD.log`. `ACP_LOG=0` turns it off;
-    `ACP_LOG_DIR` moves it.
+    `ACP_LOG_DIR` moves it; `ACP_LOG_DAYS` (default 14) sets how many days of files are kept.
   - `ACP_DEBUG=1` adds the debug lines on stderr.
 
 ---
