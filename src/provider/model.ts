@@ -184,6 +184,8 @@ interface TurnState {
   appliedModel?: string;
   /** OpenCode model id of the latest turn: the window Claude Code reports belongs to it. */
   ocModel?: string;
+  /** A `usage_update.size` arrived since the latest prompt was sent (see `reportContextWindow`). */
+  sizeThisPrompt?: boolean;
   /** Mode REQUESTED on the previous turn. When the request itself changes (the user
    *  reselects the plan agent), `modeChangedByAgent` is cleared so the new request wins. */
   requestedMode?: string;
@@ -395,7 +397,8 @@ export function questionAnswer(output: any, question: string): string | undefine
     }
     return undefined;
   }
-  const text = toolOutputText(output);
+  // The rendered text as such, whatever type it is tagged with (JSON-encoding it would escape the quotes).
+  const text = typeof output?.value === "string" ? output.value : toolOutputText(output);
   const head = `"${question}"="`;
   const at = text.indexOf(head);
   if (at < 0) return undefined;
@@ -516,10 +519,24 @@ function agentGoneError(why: string): Error {
   return new Error(`Claude Code agent process exited unexpectedly (${why}). The next message starts it again and resumes the Claude Code session.`);
 }
 
-/** A connection whose pending requests fail once `lost` rejects. The ACP SDK leaves them pending
+/** Ends every request still waiting on one connection (see `guardConnection`). */
+interface ConnectionLoss {
+  error: Error | null;
+  readonly waiting: Set<(err: Error) => void>;
+}
+
+function failRequests(loss: ConnectionLoss, err: Error) {
+  if (loss.error) return;
+  loss.error = err;
+  for (const reject of loss.waiting) reject(err);
+  loss.waiting.clear();
+}
+
+/** A connection whose pending requests fail when `loss` fires. The ACP SDK leaves them pending
  *  forever when the agent's stream ends, so a dead agent hung every live turn (and a restart, every
- *  turn still being set up). Fire-and-forget calls get a no-op handler: no unhandled rejection. */
-function guardConnection<T extends object>(raw: T, lost: Promise<never>): T {
+ *  turn still being set up). Each request leaves the waiting set as soon as it settles (a race with
+ *  one shared promise kept every past request alive); fire-and-forget calls get a no-op handler. */
+function guardConnection<T extends object>(raw: T, loss: ConnectionLoss): T {
   return new Proxy(raw, {
     get(target, prop) {
       const value = Reflect.get(target, prop);
@@ -527,9 +544,16 @@ function guardConnection<T extends object>(raw: T, lost: Promise<never>): T {
       return (...args: unknown[]) => {
         const result = value.apply(target, args);
         if (!result || typeof (result as any).then !== "function") return result;
-        const raced = Promise.race([result, lost]);
-        raced.catch(() => { /* awaited callers still get the rejection */ });
-        return raced;
+        const guarded = new Promise((resolve, reject) => {
+          if (loss.error) { reject(loss.error); return; }
+          loss.waiting.add(reject);
+          (result as Promise<unknown>).then(
+            (v) => { loss.waiting.delete(reject); resolve(v); },
+            (e) => { loss.waiting.delete(reject); reject(e); },
+          );
+        });
+        guarded.catch(() => { /* awaited callers still get the rejection */ });
+        return guarded;
       };
     },
   });
@@ -972,7 +996,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         this.decide(options, { decision: mode === "v2" ? "checkpoint-keep" : "shadow-checkpoint", session: t.sessionId, adopt: t.adoptCheckpoint });
       }
       // key reused for another conversation (or compacted, outside v2)
-      if (!(checkpoint && mode === "v2")) { this.endTurn(t); t = undefined; }
+      if (!(checkpoint && mode === "v2")) { droppedId = t.sessionId; droppedClose = this.endTurn(t); t = undefined; }
     }
 
     // (2) Reuse the live session whenever we can — this is what keeps the cache warm.
@@ -1747,6 +1771,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (!blocks.some((b) => b?.type !== "text" || b.text)) retry = false;
     const gen = ++t.gen;
     t.aborted = false;
+    t.sizeThisPrompt = false;
     t.doneResp = null;
     t.doneErr = null;
     t.genEvents = 0;
@@ -1865,7 +1890,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private onPromptDone(t: TurnState, resp: { stopReason?: string; usage?: any }) {
     // After a completed turn the agent's latest `usage_update.size` is the window Claude Code
     // really used (`result.modelUsage[].contextWindow`): the plugin announces it to OpenCode.
-    if (!t.aborted && resp && resp.stopReason !== "cancelled" && t.contextSize && t.ocModel) reportContextWindow(t.ocModel, t.contextSize);
+    // Only a size the agent sent for THIS prompt (its last one follows the turn's result, with the
+    // window Claude Code really used): a seed from the session's opening may be a placeholder.
+    if (!t.aborted && resp && resp.stopReason !== "cancelled" && t.sizeThisPrompt && t.contextSize && t.ocModel) reportContextWindow(t.ocModel, t.contextSize);
     if (!t.controller) {
       // Finished while detached. After an abort that's just the cancellation landing;
       // otherwise keep it, so the next stream of this turn can still be finished.
@@ -2276,7 +2303,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           }
           t.contextUsed = update.used;
         }
-        if (typeof update.size === "number" && update.size > 0) t.contextSize = update.size;
+        if (typeof update.size === "number" && update.size > 0) {
+          t.contextSize = update.size;
+          t.sizeThisPrompt = true;
+        }
         break;
       case "agent_message_chunk":
         if (update.content?.type === "text") {
@@ -2539,11 +2569,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (this.connecting) return this.connecting;
     // Si `connect()` lanza, `connecting` debe resetearse: si no, todos los
     // `ensureConnected()` futuros reutilizarían la promesa rechazada y colgarían.
-    this.connecting = this.connect().then(
+    const connecting: Promise<void> = this.connect().then(
       () => undefined,
-      (err) => { this.connecting = null; throw err; },
+      (err) => { if (this.connecting === connecting) this.connecting = null; throw err; },
     );
-    return this.connecting;
+    this.connecting = connecting;
+    return connecting;
   }
 
   private async connect() {
@@ -2566,15 +2597,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (model) env.ANTHROPIC_MODEL = model;
 
     const epoch = ++this.epoch;
-    let fail!: (err: Error) => void;
-    const lost = new Promise<never>((_, reject) => { fail = reject; });
-    lost.catch(() => { /* surfaced through the guarded requests */ });
-    let ended = false;
-    const end = (err: Error) => {
-      if (ended) return;
-      ended = true;
-      fail(err);
-    };
+    const loss: ConnectionLoss = { error: null, waiting: new Set() };
+    const end = (err: Error) => failRequests(loss, err);
     this.failConnection = end;
     this.connectionEnd = null;
     const stream = this.config.transport ? this.openTransport() : this.spawnAgent(env);
@@ -2598,16 +2622,18 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       }),
       stream,
     );
-    const connection: any = guardConnection(raw, lost);
+    const connection: any = guardConnection(raw, loss);
     this.connection = connection;
     // The agent going away fails what waits on it and frees its conversations; the next turn
     // starts a new agent and resumes. A connection replaced by a restart was handled there.
+    const child = this.agent;
     const gone = (why: string) => {
       const err = agentGoneError(why);
       if (current()) this.onAgentGone(err);
       end(err);
+      // The stream closed but the process may live on: nothing would ever stop it.
+      if (child && child.exitCode === null && child.signalCode === null) void stopProcess(child);
     };
-    const child = this.agent;
     child?.once("exit", (code, signal) => gone(signal ? `signal ${signal}` : `exit code ${code}`));
     child?.once("error", (e) => gone(e.message));
     (raw as any).signal?.addEventListener?.("abort", () => gone("connection closed"), { once: true });
@@ -2765,7 +2791,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  conversation's link stays in the registry, so its next turn spawns a fresh agent and
    *  resumes the same Claude Code session, as after an idle eviction. */
   async restart(): Promise<RestartReport> {
-    if (this.connecting) await this.connecting.catch(() => { /* failed connect: nothing to close */ });
+    // A connect in progress gets a moment to finish (its sessions are then closed cleanly); an agent
+    // stuck in `initialize` — the very case a restart is for — is stopped regardless.
+    if (this.connecting) await settleWithin(this.connecting, CLOSE_WAIT_MS);
     const err = restartError();
     // Taken over first: a turn arriving while the old sessions close starts the NEW agent,
     // and nothing below may touch (or kill) what it creates.

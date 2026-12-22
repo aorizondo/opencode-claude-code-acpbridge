@@ -172,3 +172,21 @@ test("/restart-acp while OpenCode runs a tool: the continuation with its result 
     await assert.rejects(run(model, opts(cont, { session: "ses_lc7" })).done, /restarted/);
   } finally { done(); }
 });
+
+test("/restart-acp while the agent hangs in initialize: bounded, and the waiting turn fails", async () => {
+  // An agent that reads nothing and answers nothing.
+  const transport = () => {
+    const c2a = new TransformStream();
+    const a2c = new TransformStream();
+    return { input: c2a.writable, output: a2c.readable };
+  };
+  const model = new ACPOrchestratorModel({ command: "fake", claudeCode: { systemPromptMode: "preset" }, transport, cwd: process.cwd() });
+  try {
+    const r = run(model, opts([SYS, user("x")], { session: "ses_lc8" }));
+    await sleep(50);
+    const t0 = Date.now();
+    await within(model.restart(), 4000, "restart");
+    assert.ok(Date.now() - t0 < 3500);
+    assert.match(String(errorOf(await within(r.done, 2000, "stuck turn"))?.message), /restarted/);
+  } finally { model.cleanup(); }
+});

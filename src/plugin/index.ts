@@ -222,8 +222,14 @@ export function titleSource(text: string): string {
   const conv = text.match(/<conversation>\n?([\s\S]*?)\n?<\/conversation>/);
   if (conv) {
     const body = conv[1];
-    const users = [...body.matchAll(/(?:^|\n\n)User: ([\s\S]*?)(?=\n\n(?:User|Assistant): |$)/g)].map((m) => m[1]);
-    if (users.length) return users[users.length - 1];
+    // Turns only after the "Recent conversation:" marker (the pasted original request may itself
+    // contain "User: " lines); the first one follows the marker's own line break.
+    const at = body.indexOf("\n\nRecent conversation:\n");
+    if (at >= 0) {
+      const recent = body.slice(at + "\n\nRecent conversation:\n".length);
+      const users = [...recent.matchAll(/(?:^|\n\n)User: ([\s\S]*?)(?=\n\n(?:User|Assistant): |$)/g)].map((m) => m[1]);
+      if (users.length) return users[users.length - 1];
+    }
     const original = body.match(/Original request:\n([\s\S]*?)(?:\n\nRecent conversation:|$)/);
     return original ? original[1] : body;
   }
@@ -652,9 +658,9 @@ export const ACPPlugin = Plugin.define({
     const lastOther = new Map<string, ModelRef>(); // last non-acp model seen per session
     const pending = new Map<string, NodeJS.Timeout>();
     const remember = (sessionID: string, model: any) => {
-      if (model?.providerID && !isProviderModel(model, providerId))
-        if (lastOther.size > 500 && !lastOther.has(sessionID)) lastOther.delete(lastOther.keys().next().value!);
-        lastOther.set(sessionID, { providerID: String(model.providerID), id: String(model.id), ...(model.variant ? { variant: String(model.variant) } : {}) });
+      if (!model?.providerID || isProviderModel(model, providerId)) return;
+      if (lastOther.size > 500 && !lastOther.has(sessionID)) lastOther.delete(lastOther.keys().next().value!);
+      lastOther.set(sessionID, { providerID: String(model.providerID), id: String(model.id), ...(model.variant ? { variant: String(model.variant) } : {}) });
     };
     const defaultModel = async (): Promise<ModelRef | undefined> => {
       try {

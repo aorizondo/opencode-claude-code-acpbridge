@@ -24,5 +24,12 @@ test("provider: a finished turn reports the agent's window for the OpenCode mode
     agent.endTurn(ns.sessionId);
     await r.done;
     assert.deepEqual(seen, [["haiku", 1_000_000]]);
+    // A turn whose prompt got no size update reports nothing (a seed/placeholder is not a figure).
+    const r2 = run(model, opts([sys("S"), user("hola"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("otra")], { session: "ses_cw" }));
+    await agent.next("prompt", (e) => /otra/.test(e.text));
+    await agent.chunk(ns.sessionId, "vale");
+    agent.endTurn(ns.sessionId);
+    await r2.done;
+    assert.equal(seen.length, 1);
   } finally { contextWindowListeners().delete(fn); done(); }
 });

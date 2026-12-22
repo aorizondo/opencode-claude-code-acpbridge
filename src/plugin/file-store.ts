@@ -1,13 +1,14 @@
 // Files under ~/.acp-model-provider shared by every OpenCode process (and by the plugin and
 // provider halves): written whole and atomically, and read-modify-write under a lock so two
 // processes updating different keys don't drop each other's update.
-import { closeSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, linkSync, mkdirSync, openSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-/** A lock older than this was left by a process that died holding it. */
-const STALE_LOCK_MS = 5_000;
-/** How long a writer waits for the lock before going on without it (best effort, never blocks). */
-const LOCK_WAIT_MS = 500;
+/** A lock older than this was left by a process that died holding it (the work under it takes
+ *  milliseconds). */
+const STALE_LOCK_MS = 2_000;
+/** How long a writer waits for the lock before going on without it (best effort, never blocks long). */
+const LOCK_WAIT_MS = 250;
 const pause = new Int32Array(new SharedArrayBuffer(4));
 
 /** Write `text` to `file` through a temporary file and a rename: readers never see half a file. */
@@ -37,7 +38,18 @@ export function withFileLock<T>(file: string, fn: () => T): T {
     } catch (e: any) {
       if (e?.code !== "EEXIST") break;
       try {
-        if (Date.now() - statSync(lock).mtimeMs > STALE_LOCK_MS) { rmSync(lock, { force: true }); continue; }
+        const st = statSync(lock);
+        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+          // Moved aside under a unique name, then checked: two writers may both have found it stale,
+          // and the second must not remove the fresh lock the first took meanwhile (it is put back).
+          const aside = `${lock}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.stale`;
+          renameSync(lock, aside);
+          if (statSync(aside).ino !== st.ino) {
+            try { linkSync(aside, lock); } catch { /* a newer one is already there */ }
+          }
+          rmSync(aside, { force: true });
+          continue;
+        }
       } catch { continue; }
       if (Date.now() > deadline) break;
       Atomics.wait(pause, 0, 0, 5);

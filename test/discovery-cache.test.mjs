@@ -165,3 +165,63 @@ test("context windows: a reported window is cached, applied by the model transfo
   }
   assert.equal([...contextWindowListeners()].length, 0, "listener removed on dispose");
 });
+
+test("pairing watcher: a Claude Code agent picked on another model is moved to acp (session events)", async () => {
+  const dir = join(root, `config-${seq++}`);
+  const command = process.execPath;
+  const args = [join(root, "unused.mjs")];
+  const claude = "/bin/true";
+  const modelKey = hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claude, v: 3, b: process.env.ANTHROPIC_BASE_URL }));
+  const cacheDir = join(homedir(), ".acp-model-provider");
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(join(cacheDir, "discovery.json"), JSON.stringify({
+    ts: Date.now(), key: modelKey,
+    data: { models: [{ id: "default", name: "Default" }], modes: [], promptCaps: {}, agentVersion: "0.112.0" },
+  }));
+  const switched = [];
+  const disposable = () => ({ dispose: async () => {} });
+  const store = new Map([["build", { id: "build", name: "build", permissions: [], mode: "primary" }]]);
+  const editor = {
+    list: () => [...store.values()],
+    get: (id) => store.get(id),
+    default() {},
+    remove(id) { store.delete(id); },
+    update(id, fn) {
+      if (!store.has(id)) store.set(id, { id, name: id, permissions: [], mode: "primary" });
+      fn(store.get(id));
+    },
+  };
+  const ctx = {
+    options: { command, args, claudeExecutable: claude, claudeAgents: false, contextWindows: false, claudeCode: { configDir: dir, systemPromptMode: "preset" } },
+    app: { version: "2.0.99" },
+    provider: { transform: async (fn) => fn({ get: () => undefined, add() {} }) },
+    agent: { transform: async (fn) => fn(editor) },
+    model: { default: async () => ({ data: { providerID: "openai", id: "gpt-x" } }) },
+    session: {
+      hook: async () => disposable(),
+      get: async () => ({ agent: "claude", model: { providerID: "openai", id: "gpt-x" }, location: { directory: "/work/app" } }),
+      switchModel: async (input) => { switched.push(input); },
+    },
+    event: {
+      subscribe: ({ signal }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield { type: "session.created", data: { sessionID: "ses_w1" } };
+          yield { type: "session.agent.selected", data: { sessionID: "ses_w1" } };
+          await new Promise((r) => signal.addEventListener("abort", r, { once: true }));
+        },
+      }),
+    },
+    permission: { hook: async () => disposable() },
+    tool: { hook: async () => disposable() },
+  };
+  const cleanup = await ACPPlugin.setup(ctx);
+  try {
+    const end = Date.now() + 3000;
+    while (!switched.length && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(switched.length, 1, "the pair is fixed once");
+    assert.equal(String(switched[0].sessionID), "ses_w1");
+    assert.equal(String(switched[0].model.providerID), "acp");
+  } finally {
+    await cleanup();
+  }
+});

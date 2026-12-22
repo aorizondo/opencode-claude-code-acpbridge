@@ -22,6 +22,10 @@ test("title: OpenCode's title prompt yields the user's words, never its framing"
   const retitle = "Here is the conversation so far:\n\n<conversation>\nOriginal request:\nfix login\n\nRecent conversation:\nUser: now add tests\n\nAssistant: done\n\nUser: deploy it to staging\n\nAssistant: ok\n</conversation>\n\nCurrent title: Fix login\nReply with only a different title.";
   assert.equal(titleFrom(asUser(retitle)), "deploy it to staging");
   assert.equal(titleSource("Here is the conversation so far:\n\n<conversation>\nOriginal request:\nrefactor the cache\n</conversation>"), "refactor the cache");
+  // One recent turn: it follows the marker's own line break.
+  assert.equal(titleSource("<conversation>\nOriginal request:\nfirst msg\n\nRecent conversation:\nUser: second msg\n\nAssistant: ok\n</conversation>"), "second msg");
+  // "User:" lines pasted inside the original request are not turns.
+  assert.equal(titleSource("<conversation>\nOriginal request:\nlog:\n\nUser: x\n</conversation>"), "log:\n\nUser: x");
   assert.equal(titleFrom(asUser("plain first message")), "plain first message");
 });
 
@@ -75,4 +79,21 @@ test("restart report: an agent that failed to stop is reported next to the ones 
   assert.match(text, /pid 7/);
   assert.match(text, /Could not restart an agent: kill EPERM/);
   assert.match(renderRestart([], ["boom"]), /Could not restart an agent: boom/);
+});
+
+test("isolated config dir: CLAUDE_CONFIG_DIR already pointing at it never deletes the credentials", async () => {
+  const { resolveConfigDir } = await import("../dist/acp/claude-config.js");
+  const base = join(homedir(), ".acp-model-provider", "claude-config");
+  mkdirSync(base, { recursive: true });
+  writeFileSync(join(base, ".credentials.json"), '{"real":true}');
+  const dir = resolveConfigDir({ configDir: "isolated" }, { CLAUDE_CONFIG_DIR: base }, {});
+  assert.equal(dir, base);
+  assert.equal(readFileSync(join(base, ".credentials.json"), "utf8"), '{"real":true}');
+});
+
+test("questionAnswer: the rendered answer is read even when tagged as JSON", async () => {
+  const { questionAnswer } = await import("../dist/provider/model.js");
+  const q = "Bash: ls";
+  const rendered = `User has answered your questions: "${q}"="Allow once". You can now continue with the user's answers in mind.`;
+  assert.equal(questionAnswer({ type: "json", value: rendered }, q), "Allow once");
 });

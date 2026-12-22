@@ -227,6 +227,9 @@ export function prepareIsolatedConfigDir(dir: string = ISOLATED_BASE, sourceDir:
   mkdirSync(dir, { recursive: true });
   const cred = join(sourceDir, ".credentials.json");
   const linked = join(dir, ".credentials.json");
+  // `CLAUDE_CONFIG_DIR` already pointing at the isolated dir (a process started from inside one of
+  // its sessions): its credentials are the real file — "re-linking" would delete them.
+  try { if (realpathSync(sourceDir) === realpathSync(dir)) return dir; } catch { /* missing source: below */ }
   if (!existsSync(cred)) return dir;
   // `linked` debe ser un symlink a las credenciales VIVAS. El agente puede refrescar
   // el token OAuth reemplazando el symlink por un fichero regular (pronto obsoleto),

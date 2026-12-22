@@ -52,8 +52,9 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 - **`/restart-acp` covers every turn.** A turn still opening its session fails with the restart error
   instead of hanging; a turn waiting on OpenCode's tools fails when their results come back instead of
   continuing an unfinished tool loop in a new session; the old sessions' `session/close` is awaited
-  (1.5 s at most) before the process is stopped; and a turn that arrives meanwhile starts the new agent
-  without being affected by the old one.
+  (1.5 s at most) before the process is stopped; an agent stuck while starting up is stopped too
+  instead of making the command wait; and a turn that arrives meanwhile starts the new agent without
+  being affected by the old one.
 - **A cancelled turn stays cancelled.** Cancelling while the session was still opening (or while a long
   history was being primed) still sent the prompt, so Claude ran a turn nobody read. Text the agent was
   still streaming for a cancelled turn could open a block the next turn never closed.
