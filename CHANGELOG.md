@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.18.3] — 2026-12-22
+
 ### Fixed
 
 - **Fable announced with the wrong limits.** `acp/fable` (Fable 5.2) matched nothing in the
