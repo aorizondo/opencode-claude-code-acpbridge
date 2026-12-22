@@ -29,7 +29,8 @@ async function sync(command?: string): Promise<void> {
   process.stdout.write(`Discovering from "${command}"…\n`);
   // The plugin's own default: Claude Code's config dir (`CLAUDE_CONFIG_DIR` or ~/.claude).
   const d = await discoverAgent({ command, claudeExecutable, claudeCode: {} });
-  const catalog = await loadAnthropicCatalog();
+  // An interactive command can wait for models.dev (≈7 MB) when every cached copy is old.
+  const catalog = await loadAnthropicCatalog({ wait: true });
   const models = buildModels(d.models, d.promptCaps, catalog);
 
   process.stdout.write(`Agent ${d.agentVersion ?? "?"} — ${d.models.length} models:\n`);

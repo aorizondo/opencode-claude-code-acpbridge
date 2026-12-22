@@ -20,7 +20,7 @@ export function buildModelsInfo(
   const built = buildModels(agentModels, promptCaps, catalog);
   return agentModels.map((am) => {
     const m = built[am.id];
-    const cat = matchCatalog(am.id, catalog);
+    const cat = matchCatalog(am.id, catalog, am);
     const released = cat?.release_date ? Math.trunc(Date.parse(cat.release_date) / 1000) || 0 : 0;
     return {
       ...Model.Info.default(pid, Model.ID.make(m.id)),

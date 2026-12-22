@@ -8,6 +8,21 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fable announced with the wrong limits.** `acp/fable` (Fable 5.2) matched nothing in the
+  models.dev catalogue — the alias fallback only knew opus, sonnet and haiku — so OpenCode got a
+  200K window, an 8K output limit and no cost for a 1M / 128K model. Switching a long conversation
+  to it made OpenCode compact before its first turn. Aliases now take the model Claude Code labels
+  them with ("Fable 5.2" → `claude-fable-5-2`, "Opus 5.5" for `default`) and fall back to the
+  newest of their family, fable and mythos included.
+- **A months-old catalogue was used as if fresh.** The plugin read OpenCode's models.dev copy
+  whatever its age, and OpenCode's own download (≈7 MB) times out on a slow link, so models
+  released since (Fable 5.2, Sonnet 5.5, Haiku 5.5) were missing and their aliases got older
+  models' limits and prices. The fresher of OpenCode's copy and the plugin's own is used now; when
+  both are over a day old, models.dev is downloaded in the background (up to 3 min, not retried
+  for 10 min after a failure) for the next load. `npx … sync` waits for that download.
+
 ## [0.18.2] — 2026-12-22
 
 ### Fixed

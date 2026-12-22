@@ -144,8 +144,13 @@ the plugin also adds the `claude` and `claude-plan` agents. Check from a termina
   first after the cache expires) pays the 3–5 s it takes to start the agent. Force a refresh
   with `npx opencode-claude-code-acpbridge sync claude-agent-acp`, which clears the discovery,
   models.dev and custom-agents caches.
-- **Metadata** comes from the same catalogue OpenCode uses, `~/.cache/opencode/models.json`,
-  falling back to `https://models.dev/api.json`. Costs are informational.
+- **Metadata** comes from the models.dev catalogue: the fresher of OpenCode's copy
+  (`~/.cache/opencode/models.json`) and the plugin's own (`~/.acp-model-provider/models-dev.json`).
+  When both are over a day old they are still used, and `https://models.dev/api.json` is
+  downloaded in the background for the next load (OpenCode's own download can time out on a slow
+  link and leave its copy months old). An alias takes the model Claude Code labels it with
+  (`fable` → "Fable 5.2" → `claude-fable-5-2`, `default` → "Opus 5.5"); a model the catalogue
+  doesn't list yet gets the newest of its family. Costs are informational.
 - **Your own provider entry wins.** If you already declare a provider with the same id
   yourself, the plugin leaves it alone.
 

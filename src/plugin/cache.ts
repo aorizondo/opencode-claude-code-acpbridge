@@ -20,6 +20,18 @@ export function readCache<T>(name: string, ttlMs: number): T | null {
 }
 
 /** Read only if the stored key matches (e.g. a hash of the relevant options). */
+/** An entry with its write time, however old (to pick the freshest of several sources). */
+export function readCacheDated<T>(name: string): { ts: number; data: T } | null {
+  try {
+    const file = join(DIR, name);
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, "utf8")) as { ts?: number; data?: T };
+    return typeof raw?.ts === "number" && raw.data != null ? { ts: raw.ts, data: raw.data } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function readCacheKeyed<T>(name: string, ttlMs: number, key: string): T | null {
   try {
     const file = join(DIR, name);

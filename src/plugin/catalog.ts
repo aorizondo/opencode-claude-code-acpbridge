@@ -1,13 +1,15 @@
 // Model metadata (cost, limits, modalities, …) for the discovered agent models,
 // sourced from the authoritative models.dev catalog — the same one OpenCode uses
-// and caches in ~/.cache/opencode/models.json. We reuse that cache when present
-// and only fetch as a fallback. Agent aliases (sonnet/haiku/opus) map to the
-// latest model of that family; capabilities are refined with the agent's
-// promptCapabilities.
-import { readFileSync, existsSync } from "node:fs";
+// and caches in ~/.cache/opencode/models.json. The freshest of that cache and our
+// own is used at once; when both are over a day old, models.dev is fetched in the
+// background for the next load (OpenCode's own refresh times out on slow links and
+// can leave its cache months old). Agent aliases ("default", "opus", "fable"…) map
+// to the model the agent labels them with ("Fable 5.2"), else to the latest of their
+// family; capabilities are refined with the agent's promptCapabilities.
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readCache, writeCache } from "./cache.js";
+import { readCacheDated, writeCache } from "./cache.js";
 import type { DiscoveredModel } from "./discover.js";
 
 const MODELS_DEV_URL = process.env.OPENCODE_MODELS_URL
@@ -15,7 +17,12 @@ const MODELS_DEV_URL = process.env.OPENCODE_MODELS_URL
   : "https://models.dev/api.json";
 const OPENCODE_CACHE = join(homedir(), ".cache", "opencode", "models.json");
 const TTL = 24 * 60 * 60 * 1000;
+/** How long the plugin's setup waits for models.dev when it has no catalogue at all. */
 const FETCH_TIMEOUT_MS = 5_000;
+/** The download itself: api.json is ~7 MB, which takes well over 5 s on a slow link. */
+const REFRESH_TIMEOUT_MS = 180_000;
+/** After a failed download, loads in this window don't start another one. */
+const RETRY_AFTER_MS = 10 * 60_000;
 
 const DEBUG = !!process.env.ACP_DEBUG;
 const dbg = (m: string) => { if (DEBUG) process.stderr.write(`[acp-catalog] ${m}\n`); };
@@ -34,44 +41,101 @@ export interface CatalogModel {
   modalities?: { input: string[]; output: string[] };
 }
 
-/** Anthropic models from models.dev (OpenCode's cache first, then fetch, then {}). */
-export async function loadAnthropicCatalog(): Promise<Record<string, CatalogModel>> {
-  try {
-    if (existsSync(OPENCODE_CACHE)) {
-      const all = JSON.parse(readFileSync(OPENCODE_CACHE, "utf8"));
-      const anth = all?.anthropic?.models;
-      if (anth && Object.keys(anth).length) { dbg(`metadata from OpenCode cache (${Object.keys(anth).length} models)`); return anth; }
-    }
-  } catch { /* ignore */ }
+type Catalog = Record<string, CatalogModel>;
 
-  const cached = readCache<Record<string, CatalogModel>>("models-dev.json", TTL);
-  if (cached && Object.keys(cached).length) { dbg("metadata from own cache"); return cached; }
-
+/** OpenCode's copy of models.dev, dated by the file's mtime. */
+function openCodeCatalog(): { ts: number; data: Catalog } | null {
   try {
-    // Bounded: this runs inside the plugin's setup, and a network that drops packets would hold
-    // OpenCode's start (and the provider's registration) until the OS gives up on the connection.
-    const res = await fetch(MODELS_DEV_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const all: any = await res.json();
-    const anth: Record<string, CatalogModel> = all?.anthropic?.models ?? {};
-    if (Object.keys(anth).length) writeCache("models-dev.json", anth);
-    dbg(`metadata fetched from models.dev (${Object.keys(anth).length} models)`);
-    return anth;
-  } catch (e) {
-    dbg(`models.dev unavailable: ${e instanceof Error ? e.message : String(e)}`);
-    // The last catalogue we had, however old, beats none (costs and limits stay filled in).
-    return readCache<Record<string, CatalogModel>>("models-dev.json", Infinity) ?? {};
+    if (!existsSync(OPENCODE_CACHE)) return null;
+    const anth = JSON.parse(readFileSync(OPENCODE_CACHE, "utf8"))?.anthropic?.models;
+    return anth && Object.keys(anth).length ? { ts: statSync(OPENCODE_CACHE).mtimeMs, data: anth } : null;
+  } catch {
+    return null;
   }
 }
 
-export function matchCatalog(id: string, catalog: Record<string, CatalogModel>): CatalogModel | null {
+let refreshing: Promise<Catalog | null> | null = null;
+let failedAt = 0;
+
+async function fetchCatalog(): Promise<Catalog | null> {
+  try {
+    const res = await fetch(MODELS_DEV_URL, { signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const anth: Catalog = ((await res.json()) as any)?.anthropic?.models ?? {};
+    if (!Object.keys(anth).length) throw new Error("no Anthropic models in the catalogue");
+    writeCache("models-dev.json", anth);
+    failedAt = 0;
+    dbg(`metadata fetched from models.dev (${Object.keys(anth).length} models)`);
+    return anth;
+  } catch (e) {
+    failedAt = Date.now();
+    dbg(`models.dev unavailable: ${e instanceof Error ? e.message : String(e)}`);
+    return null;
+  }
+}
+
+/** One download at a time; it keeps going after a caller stops waiting, for the next load. */
+function refreshCatalog(): Promise<Catalog | null> {
+  if (!refreshing) {
+    const p = fetchCatalog();
+    refreshing = p;
+    void p.finally(() => { if (refreshing === p) refreshing = null; });
+  }
+  return refreshing;
+}
+
+function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([p, new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })])
+    .finally(() => clearTimeout(timer));
+}
+
+/**
+ * Anthropic models from models.dev: the freshest of OpenCode's cache and ours. An old one is
+ * still served as is (limits and costs seldom change) while a download refreshes it for the next
+ * load. Only with no catalogue at all does the plugin wait, and briefly: this runs inside its
+ * setup, before the provider registers. `wait` (the CLI) waits for the download instead.
+ */
+export async function loadAnthropicCatalog(opts: { wait?: boolean } = {}): Promise<Catalog> {
+  const own = readCacheDated<Catalog>("models-dev.json");
+  const best = [openCodeCatalog(), own && Object.keys(own.data).length ? own : null]
+    .filter((c): c is { ts: number; data: Catalog } => !!c)
+    .sort((a, b) => b.ts - a.ts)[0];
+  if (best && Date.now() - best.ts <= TTL) return best.data;
+  if (opts.wait) return (await refreshCatalog()) ?? best?.data ?? {};
+  if (best) {
+    if (Date.now() - failedAt > RETRY_AFTER_MS) void refreshCatalog();
+    dbg(`catalogue from ${new Date(best.ts).toISOString()} — refreshing in the background`);
+    return best.data;
+  }
+  return (await within(refreshCatalog(), FETCH_TIMEOUT_MS)) ?? {};
+}
+
+const FAMILIES = ["opus", "sonnet", "haiku", "fable", "mythos"];
+
+/** "Fable 5.2" → `claude-fable-5-2`: how the agent labels what an alias stands for. */
+function labelledId(label: string | undefined): string | null {
+  const m = label ? /\b(opus|sonnet|haiku|fable|mythos)\s+(\d+)(?:\.(\d+))?(?![\w.])/i.exec(label) : null;
+  return m ? `claude-${m[1].toLowerCase()}-${m[2]}${m[3] ? `-${m[3]}` : ""}` : null;
+}
+
+/**
+ * The catalogue entry for an agent model: its own id, else the model its label names (the
+ * aliases: "fable" is "Fable 5.2", "default" says "Opus 5.5" in its description), else — for a
+ * model the catalogue doesn't list yet — the newest of its family.
+ */
+export function matchCatalog(
+  id: string,
+  catalog: Record<string, CatalogModel>,
+  labels: { name?: string; description?: string } = {},
+): CatalogModel | null {
   if (catalog[id]) return catalog[id];
+  const labelled = [labels.name, labels.description].map(labelledId).filter((x): x is string => !!x);
+  for (const cid of labelled) if (catalog[cid]) return catalog[cid];
   const lower = id.toLowerCase();
-  let family: string | null = null;
-  if (lower.includes("opus") || lower === "default") family = "claude-opus"; // the agent's "default" = Opus 4.7
-  else if (lower.includes("sonnet")) family = "claude-sonnet";
-  else if (lower.includes("haiku")) family = "claude-haiku";
-  if (!family) return null;
+  const name = FAMILIES.find((f) => lower.includes(f)) ?? labelled[0]?.split("-")[1] ?? (lower === "default" ? "opus" : null);
+  if (!name) return null;
+  const family = `claude-${name}`;
   const inFamily = Object.values(catalog).filter((m) => m.family === family);
   if (!inFamily.length) return null;
   inFamily.sort((a, b) => (b.release_date ?? "").localeCompare(a.release_date ?? ""));
@@ -95,7 +159,7 @@ export function buildModels(
 
   const out: Record<string, any> = {};
   for (const am of agentModels) {
-    const cat = matchCatalog(am.id, catalog);
+    const cat = matchCatalog(am.id, catalog, am);
     // `sonnet[1m]`-style variants (or a `-1m` id segment), not any id that merely contains "1m".
     const is1m = /\[1m\]|(?:^|[-_])1m(?:$|[-_])/i.test(am.id);
     const reasoning = cat?.reasoning ?? true;
