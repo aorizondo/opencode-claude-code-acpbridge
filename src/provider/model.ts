@@ -43,7 +43,7 @@ import { agentEnv, buildClaudeCodeOptions, claudeConfigDirOf, type ClaudeCodeCon
 import { BASE_PROMPT, POINTER_PROMPT } from "../acp/base-prompt.js";
 import { sanitizeHarnessText, systemUpdate } from "../acp/harness.js";
 import { setLink, updateUsage } from "../plugin/sessions.js";
-import { addAlwaysRule, evaluate as evaluateBridge } from "../plugin/bridge-rules.js";
+import { addAlwaysRule, evaluate as evaluateBridge, isCompoundCommand } from "../plugin/bridge-rules.js";
 import { DEBUG, logger } from "../log.js";
 import { record, recording, sanitizePrompt } from "./recorder.js";
 import {
@@ -215,6 +215,9 @@ interface TurnState {
   /** OpenCode agent driving this turn (`claude`, `claude-plan`, …), for logs
    *  and for the notice shown when the agent leaves plan mode on its own. */
   ocAgent?: string;
+  /** Whose permission rules apply (`ocRulesScope`: the OpenCode location the plugin instance serves):
+   *  two projects may configure the same agent id differently. */
+  rulesScope?: string;
   /** One key per NON-SYSTEM message the ACP agent has already been told about.
    *  Comparing this against the incoming prompt distinguishes a normal append from
    *  a REVERT (prompt is a strict prefix) or a compaction (histories diverge). */
@@ -338,10 +341,87 @@ interface PermissionVerdict {
   always: boolean;
 }
 
-/** Dialog labels — also the strings the verdict parser looks for (see `questionVerdict`). */
+/** Dialog labels — also the exact answers the verdict accepts (see `questionVerdict`). */
 const ALLOW_ONCE = "Allow once";
 const ALWAYS_ALLOW = "Always allow";
 const DENY = "Deny";
+/** The question of the ExitPlanMode dialog (see `askPlanApproval`). */
+const PLAN_QUESTION = "Approve the plan above?";
+
+/** A tool-result output that is an error (OpenCode RejectedError and the like). */
+export function isErrorToolOutput(output: any): boolean {
+  const ty = output?.type;
+  return ty === "error-text" || ty === "error-json" || ty === "error";
+}
+
+/** A tool-result output as plain text. */
+export function toolOutputText(output: any): string {
+  if (!output) return "";
+  if (output.type === "text" || output.type === "error-text") return String(output.value ?? "");
+  if (output.type === "json" || output.type === "error-json") return JSON.stringify(output.value);
+  if (output.type === "content") return (output.value as any[]).map((c) => (c.type === "text" ? c.text : "")).join("");
+  return typeof output === "string" ? output : JSON.stringify(output);
+}
+
+/** Answer labels compared loosely: case, surrounding space, `_`/`-` and repeated spaces. */
+function normLabel(s: string): string {
+  return String(s ?? "").trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+}
+
+/** End of OpenCode V2's model-facing text for a `question` answer (core tool/plugin/question.ts
+ *  `toModelContent`): `User has answered your questions: "<question>"="<answer>". You can now continue…`. */
+const ANSWER_TAIL = `". You can now continue`;
+
+/** The answer the user gave to OUR question: typed output (`{ answers: [["…"]] }`) first, else
+ *  the text OpenCode renders for the model, read right after the exact question we asked. Never a
+ *  search over the whole output: the question carries agent-controlled text (a command, a path),
+ *  so `echo "always allow"` answered with Deny used to read as an approval. Undefined when no
+ *  answer can be read (dismissed, error, unknown shape): the caller fails closed. */
+export function questionAnswer(output: any, question: string): string | undefined {
+  if (!output || isErrorToolOutput(output)) return undefined;
+  const answers = output?.value?.answers;
+  if (Array.isArray(answers)) {
+    const first = answers[0];
+    const cand = Array.isArray(first) ? first[0] : first;
+    if (typeof cand === "string") return cand;
+    // Should OpenCode ever type the answer (an object with a stable id), prefer that.
+    if (cand && typeof cand === "object") {
+      const stable = (cand as any).label ?? (cand as any).value ?? (cand as any).text ?? (cand as any).optionId ?? (cand as any).id;
+      if (typeof stable === "string") return stable;
+    }
+    return undefined;
+  }
+  const text = toolOutputText(output);
+  const head = `"${question}"="`;
+  const at = text.indexOf(head);
+  if (at < 0) return undefined;
+  const rest = text.slice(at + head.length);
+  const end = rest.lastIndexOf(ANSWER_TAIL);
+  if (end >= 0) return rest.slice(0, end);
+  return rest.endsWith('"') ? rest.slice(0, -1) : undefined;
+}
+
+/** Approve a bridged permission ONLY when the answer to our question is exactly one of the
+ *  allow labels. Errors, dismissals, typed answers and anything unreadable deny. */
+export function questionVerdict(output: any, question: string): PermissionVerdict {
+  const answer = normLabel(questionAnswer(output, question) ?? "");
+  if (answer && answer === normLabel(ALWAYS_ALLOW)) return { approved: true, always: true };
+  if (answer && answer === normLabel(ALLOW_ONCE)) return { approved: true, always: false };
+  return { approved: false, always: false };
+}
+
+/** First words that run whatever follows them: "always allow `sudo *`" would approve anything,
+ *  so for these the rule is the exact command. */
+const COMMAND_WRAPPERS = new Set([
+  "sudo", "doas", "su", "env", "nohup", "timeout", "time", "nice", "xargs", "exec", "eval", "command", "builtin",
+  "sh", "bash", "zsh", "fish", "dash", "ksh", "python", "python3", "node", "deno", "bun", "perl", "ruby", "php",
+  "npx", "bunx", "pnpx", "uvx", "ssh",
+]);
+
+/** ExitPlanMode answers that never hand out more than "ask me about edits": claude-agent-acp ≥ 0.112
+ *  ids first, then the older bare mode ids. Its elevated choices (auto, bypass, clear context) are
+ *  `allow_always` and listed FIRST, so picking the first allow option granted the broadest one. */
+const SAFE_PLAN_EXITS = ["exit-plan-default", "default", "exit-plan-accept-edits", "acceptEdits"];
 
 function emptyUsage(): LanguageModelV3Usage {
   return {
@@ -907,6 +987,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           if (ocSession) live.ocSession = ocSession;
           if (po.ocAgent) live.ocAgent = String(po.ocAgent);
           live.hasQuestion = typeof po.hasQuestion === "boolean" ? po.hasQuestion : undefined;
+          live.rulesScope = typeof po.ocRulesScope === "string" ? po.ocRulesScope : undefined;
           live.ocModel = this.callModel.get(options) ?? this.modelId;
           await this.applySessionConfig(live, ctrl);
           // The tail opens with the agent's OWN previous answer (V2 stores it after we
@@ -1075,6 +1156,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       ocSession,
       ocAgent: po.ocAgent ? String(po.ocAgent) : undefined,
       hasQuestion: typeof po.hasQuestion === "boolean" ? po.hasQuestion : undefined,
+      rulesScope: typeof po.ocRulesScope === "string" ? po.ocRulesScope : undefined,
       isChild: isChildCall(options),
       defaultEffort,
       resumed: !replayFull,
@@ -1848,15 +1930,18 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       const rej = opts.find((o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId === "reject");
       return rej ? { outcome: { outcome: "selected", optionId: rej.optionId } } : { outcome: { outcome: "cancelled" } };
     }
-    // Approving an ExitPlanMode must NOT silently hand out bypass/auto. The agent
-    // offers, in order, `bypassPermissions`, `auto`, `acceptEdits`, `default` — and
-    // picking the first `allow_*` would grant the broadest one. Approving a plan means
-    // "go ahead, still asking me about edits" → prefer `default`.
+    // Approving an ExitPlanMode must NOT silently hand out bypass/auto/clear-context: the agent
+    // lists those first. Approving a plan means "go ahead, still asking me about edits".
     if (params?.toolCall?.kind === "switch_mode") {
-      const safe = opts.find((o) => o.optionId === "default") ?? opts.find((o) => o.optionId === "acceptEdits");
-      if (safe) return { outcome: { outcome: "selected", optionId: safe.optionId } };
+      for (const id of SAFE_PLAN_EXITS) {
+        const safe = opts.find((o) => o.optionId === id);
+        if (safe) return { outcome: { outcome: "selected", optionId: safe.optionId } };
+      }
     }
-    const opt = opts.find((o) => o.kind === "allow_once" || o.kind === "allow_always" || o.optionId === "allow") ?? opts[0];
+    // A one-off approval first: an `allow_always` option makes the agent write a rule of its own.
+    const opt = opts.find((o) => o.kind === "allow_once")
+      ?? opts.find((o) => o.kind === "allow_always" || o.optionId === "allow")
+      ?? opts[0];
     return opt ? { outcome: { outcome: "selected", optionId: opt.optionId } } : { outcome: { outcome: "cancelled" } };
   }
 
@@ -1864,10 +1949,16 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  name — `title` is a human label like "Read /path", "Write /path", "Skill" — so
    *  we take the first token. This becomes the permission key, so per-tool rules
    *  (`permission: { Read: … }`) match. The full title travels separately as metadata. */
-  private permToolName(toolCall: any): string {
+  private permToolName(toolCall: any, t?: TurnState): string {
     // ExitPlanMode surfaces as a `switch_mode` permission — give it a stable, rule-able
     // name so the prompt reads clearly and `permission: { ExitPlanMode: … }` matches.
     if (toolCall?.kind === "switch_mode") return "ExitPlanMode";
+    // The real name: the request's own `_meta` (subagent / MCP calls), else the `tool_call`
+    // the agent announced just before asking (claude-agent-acp ≥ 0.112 titles a Bash request
+    // with the command itself, so its first token was `git`, not `Bash`).
+    const known = toolCall?._meta?.claudeCode?.toolName
+      ?? (toolCall?.toolCallId ? t?.nativeCalls.get(String(toolCall.toolCallId))?.toolName : undefined);
+    if (typeof known === "string" && known) return known;
     const title = String(toolCall?.title ?? "").trim();
     return title.split(/\s+/)[0] || String(toolCall?.kind ?? "") || "tool";
   }
@@ -1893,12 +1984,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // a ciegas. Con el stream cerrado por un paso de tools, la pregunta se encola.
     if (!t || t.aborted) return Promise.resolve(this.permOutcome(params, false));
     const toolCall = params?.toolCall;
-    const native = this.permToolName(toolCall);
+    const native = this.permToolName(toolCall, t);
     const target = this.bridgeTarget(toolCall);
     const agent = t.ocAgent ?? "default";
     // (1) allow/deny rules answer outright — no dialog, same as a native tool
     // OpenCode would resolve itself.
-    const rules = evaluateBridge(agent, native, target.pattern);
+    const rules = evaluateBridge(agent, native, target.pattern, { shell: toolCall?.kind === "execute", scope: t.rulesScope });
     dbg(`requestPermission(${native} → ${target.pattern}) agent=${agent} rules=${rules}`);
     if (rules === "allow") return Promise.resolve(this.permOutcome(params, true));
     if (rules === "deny") return Promise.resolve(this.permOutcome(params, false));
@@ -1914,13 +2005,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const callId = `${t.idPrefix}perm_${++this.idSeq}`;
     dbg(`requestPermission(${native}) → bridge as question (${callId})`);
     if (toolCall?.kind === "switch_mode") return this.askPlanApproval(t, callId, params);
+    const question = `${native}: ${toolCall?.title ?? target.pattern}`;
     return new Promise<{ outcome: any }>((resolve) => {
       t.pendingPermissions.set(callId, (output: any) => {
-        const verdict = this.questionVerdict(output);
+        const verdict = questionVerdict(output, question);
         if (verdict.approved && verdict.always && target.always) addAlwaysRule(agent, native, target.always);
         resolve(this.permOutcome(params, verdict.approved));
       });
-      this.emitPermissionCall(t, callId, toolCall, native, target);
+      this.emitPermissionCall(t, callId, question, target);
     });
   }
 
@@ -1930,26 +2022,28 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  rejected and the text reaches the agent as a message, so it revises the plan. */
   private askPlanApproval(t: TurnState, callId: string, params: any): Promise<{ outcome: any }> {
     const options: any[] = (params?.options ?? []).filter((o: any) => o?.optionId && o?.name);
-    const reject = options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+    const isReject = (o: any) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId === "reject" || o.optionId === "plan";
+    const reject = options.find(isReject);
     const input = JSON.stringify({
       questions: [{
-        question: "Approve the plan above?",
+        question: PLAN_QUESTION,
         header: "Plan",
         options: options.map((o) => ({
           label: String(o.name),
-          description: o.optionId === "plan" ? "Reject and keep refining the plan (or type what to change)" : `Approve; session mode → ${o.optionId}`,
+          description: isReject(o) ? "Reject and keep refining the plan (or type what to change)" : "Approve the plan and start implementing",
         })),
       }],
     });
     return new Promise<{ outcome: any }>((resolve) => {
       t.pendingPermissions.set(callId, (output: any) => {
-        const picked = this.isErrorOutput(output) ? undefined : this.answerLabel(output);
-        const norm = this.normalizeAnswer(picked ?? "");
-        const match = norm ? options.find((o) => this.normalizeAnswer(String(o.name)) === norm) : undefined;
+        const picked = questionAnswer(output, PLAN_QUESTION);
+        const norm = normLabel(picked ?? "");
+        const match = norm ? options.find((o) => normLabel(String(o.name)) === norm) : undefined;
         if (match) { resolve({ outcome: { outcome: "selected", optionId: match.optionId } }); return; }
         resolve(reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : { outcome: { outcome: "cancelled" } });
+        // A typed answer is feedback on the plan; no readable answer (dismissed, error) is a plain "no".
         const feedback = String(picked ?? "").trim();
-        if (feedback && !t.aborted) this.sendPrompt(t, [{ type: "text", text: `Feedback on the proposed plan — keep planning and revise it:\n${feedback}` }]);
+        if (feedback && norm !== "unanswered" && !t.aborted) this.sendPrompt(t, [{ type: "text", text: `Feedback on the proposed plan — keep planning and revise it:\n${feedback}` }]);
       });
       this.addStepItem(t, { id: callId, toolName: "question", input, preface: this.planText(params?.toolCall) || undefined });
     });
@@ -1968,8 +2062,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       toolCall?.title ||
       "",
     ).trim();
-    const always =
-      toolCall?.kind === "execute" && text.includes(" ") ? `${text.split(/\s+/)[0]} *` : text || undefined;
+    let always: string | undefined = text || undefined;
+    if (toolCall?.kind === "execute" && text) {
+      const first = text.split(/\s+/)[0];
+      // A chained/redirected command gets no "always" (a glob would approve the whole chain), and
+      // a wrapper (`sudo`, `bash -c`, `python`…) only its exact command.
+      if (isCompoundCommand(text)) always = undefined;
+      else if (text.includes(" ") && !COMMAND_WRAPPERS.has(first)) always = `${first} *`;
+    }
     return { pattern: text || "*", always };
   }
 
@@ -1980,14 +2080,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private emitPermissionCall(
     t: TurnState,
     callId: string,
-    toolCall: any,
-    native: string,
+    question: string,
     target: { pattern: string; always?: string },
   ) {
     const input = JSON.stringify({
       questions: [
         {
-          question: `${native}: ${toolCall?.title ?? target.pattern}`,
+          question,
           header: "Permission",
           options: [
             { label: ALLOW_ONCE, description: "Approve this action for this call only" },
@@ -2068,8 +2167,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  replayed to other providers as calls they don't know). OpenCode's own tools
    *  (mcp__host__*) are skipped: they're already in the history. */
   private onNativeTool(t: TurnState, u: any) {
+    if (!u?.toolCallId) return;
     const mode = this.config.claudeCode?.nativeActivity ?? "text";
-    if (mode === "off" || !u?.toolCallId) return;
     const meta = u._meta?.claudeCode ?? {};
     const prev = t.nativeCalls.get(u.toolCallId) ?? {};
     const call = {
@@ -2077,9 +2176,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       title: (typeof u.title === "string" && u.title) || prev.title,
       parent: meta.parentToolUseId ?? prev.parent,
     };
+    // Tracked even with the activity lines off: the permission bridge reads the tool name here.
     t.nativeCalls.set(u.toolCallId, call);
     if (u.status !== "completed" && u.status !== "failed") return;
     t.nativeCalls.delete(u.toolCallId);
+    if (mode === "off") return;
     const name = String(call.toolName ?? "");
     if (!name || name.startsWith("mcp__") || NATIVE_SILENT.has(name)) return;
     const result = NATIVE_WITH_RESULT.has(name) ? this.nativeResultText(u) : "";
@@ -2157,7 +2258,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (own && typeof own === "object") return own as Record<string, any>;
     const SHAPE_KEYS = new Set([
       "ocSession", "ocAgent", "resumeId", "resumeLen", "resumeImported", "resumeConvKey", "resumeLastUsage", "resumeIdPrefixes",
-      "requestKind", "hasQuestion", "ocDirectory", "resumeCwd", "resumeSysHash",
+      "requestKind", "hasQuestion", "ocDirectory", "ocRulesScope", "resumeCwd", "resumeSysHash",
       "mode", "effort", "thinking", "systemPromptMode", "basePrompt", "forwardEnvContext",
       "tools", "allowedTools", "disallowedTools", "settingSources", "strictMcpConfig",
       "nativeTools", "resourceSearch", "nativeSubagents", "nativeSkills", "projectMemory", "skillShell",
@@ -2875,58 +2976,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return null;
   }
 
-  /** A tool-result is an error/denial when its output type is error-* (OpenCode
-   *  RejectedError) — used by the permission bridge to map approve vs reject. */
   private isErrorOutput(output: any): boolean {
-    const ty = output?.type;
-    return ty === "error-text" || ty === "error-json" || ty === "error";
-  }
-
-  /** Approve a bridged permission ONLY on an explicit positive answer to the
-   *  `question` dialog. Errors, dismissals, and any ambiguous output (including
-   *  a typed-in answer) fail CLOSED so an unclear verdict never runs the tool.
-   *  Verificado: OpenCode V2 no expone identificador estable (sin schema de la tool
-   *  `question` en node_modules/@opencode-ai ni en /opt/OpenCode/resources; el shape
-   *  documentado es etiqueta en `{ answers: [["…"]] }` o texto renderizado) → match
-   *  por etiqueta normalizada (minúsculas, trim, "_" y espacios colapsados) con
-   *  fallback deny ante cualquier cosa no reconocida. Flujo de 3 opciones intacto. */
-  private questionVerdict(output: any): PermissionVerdict {
-    if (this.isErrorOutput(output)) return { approved: false, always: false };
-    const answer = this.normalizeAnswer(this.answerLabel(output));
-    if (answer.includes("always allow")) return { approved: true, always: true };
-    if (answer.includes("allow once")) return { approved: true, always: false };
-    return { approved: false, always: false };
-  }
-
-  /** Normaliza una etiqueta de respuesta para el match robusto. */
-  private normalizeAnswer(s: string): string {
-    return String(s ?? "").trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
-  }
-
-  /** The chosen label: typed output (`{ answers: [["Always allow"]] }`) first,
-   *  then the rendered text fallback (`"question"="Always allow"`). */
-  private answerLabel(output: any): string {
-    const answers = output?.value?.answers;
-    if (Array.isArray(answers)) {
-      const first = answers[0];
-      const cand = Array.isArray(first) ? first[0] : first;
-      if (typeof cand === "string") return cand;
-      // Por si OpenCode V2 tipa la respuesta algún día (objeto con optionId/id
-      // estable): preferir el identificador antes que el texto renderizado.
-      if (cand && typeof cand === "object") {
-        const stable = (cand as any).label ?? (cand as any).value ?? (cand as any).text ?? (cand as any).optionId ?? (cand as any).id;
-        if (typeof stable === "string") return stable;
-      }
-    }
-    return this.outputToText(output);
+    return isErrorToolOutput(output);
   }
 
   private outputToText(output: any): string {
-    if (!output) return "";
-    if (output.type === "text" || output.type === "error-text") return String(output.value ?? "");
-    if (output.type === "json" || output.type === "error-json") return JSON.stringify(output.value);
-    if (output.type === "content") return (output.value as any[]).map((c) => (c.type === "text" ? c.text : "")).join("");
-    return typeof output === "string" ? output : JSON.stringify(output);
+    return toolOutputText(output);
   }
 
   /** OpenCode tool output → MCP CallToolResult. Structured content (images from a

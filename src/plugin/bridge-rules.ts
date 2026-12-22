@@ -12,7 +12,7 @@
 // rules whose `action` is the wildcard are IGNORED. V2's defaults start with
 // `*: allow`, which would silently auto-approve every native Claude tool; the V1
 // behaviour (and the safe one for a bridged agent) is to ask.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -27,15 +27,31 @@ export interface BridgeRule {
 
 export type Verdict = BridgeRule["effect"];
 
-/** Per-agent rules, published by the plugin's `agent.transform` (replayed on config reload). */
+/** Per-agent rules, published by the plugin's `agent.transform` (replayed on config reload). Keyed
+ *  by scope (the OpenCode location the plugin instance serves) AND agent: one OpenCode process
+ *  serves several projects, and each may configure the same agent id with other rules. */
 const agents = new Map<string, BridgeRule[]>();
+const ruleKey = (scope: string | undefined, agentID: string) => `${scope ?? ""}\0${agentID}`;
 
-/** "Always allow" decisions persisted across restarts, per agent. Loaded lazily and cached. */
+/** "Always allow" decisions persisted across restarts, per agent. Cached, and re-read when the file
+ *  changes on disk: another OpenCode process may have saved a decision since. */
 let always: Record<string, BridgeRule[]> | undefined;
+let alwaysStamp = "";
+
+function fileStamp(): string {
+  try {
+    const st = statSync(FILE);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "";
+  }
+}
 
 function loadAlways(): Record<string, BridgeRule[]> {
-  if (always) return always;
+  const stamp = fileStamp();
+  if (always && stamp === alwaysStamp) return always;
   always = readAlwaysDisk();
+  alwaysStamp = stamp;
   return always;
 }
 
@@ -56,14 +72,20 @@ function atomicWriteJson(data: unknown): void {
   renameSync(tmp, FILE);
 }
 
-/** Publish an agent's rules (replaces the previous snapshot for that agent). */
-export function publishAgentRules(agentID: string, rules: readonly BridgeRule[]): void {
-  agents.set(agentID, [...rules]);
+/** Publish an agent's rules for one scope (replaces the previous snapshot for that agent there). */
+export function publishAgentRules(agentID: string, rules: readonly BridgeRule[], scope?: string): void {
+  agents.set(ruleKey(scope, agentID), [...rules]);
 }
 
-/** Rules an agent has published (empty when the plugin hasn't seen it). */
-export function agentRules(agentID: string): readonly BridgeRule[] {
-  return agents.get(agentID) ?? [];
+/** Rules an agent has published in a scope (empty when the plugin hasn't seen it). */
+export function agentRules(agentID: string, scope?: string): readonly BridgeRule[] {
+  return agents.get(ruleKey(scope, agentID)) ?? [];
+}
+
+/** A shell command that chains, substitutes or redirects: a glob rule (`git *`) must never
+ *  approve it, since `git status; curl … | sh` also starts with `git `. */
+export function isCompoundCommand(cmd: string): boolean {
+  return /[;&|`<>\n\r]|\$\(/.test(cmd);
 }
 
 /** Persist an "always allow" decision for one (agent, tool, target). Idempotent. */
@@ -80,6 +102,7 @@ export function addAlwaysRule(agentID: string, action: string, resource: string)
     list.push({ action, resource, effect: "allow" });
     atomicWriteJson(all);
     always = all;
+    alwaysStamp = fileStamp();
   } catch {
     /* best-effort: a lost rule only means asking one more time next run */
   }
@@ -90,16 +113,27 @@ export function addAlwaysRule(agentID: string, action: string, resource: string)
  * `resource` the target (command / skill / path). Always-rules win over the
  * agent's configured rules (they are the user's latest decision); `*`-action
  * rules are skipped and the default is `ask`, so nothing auto-approves.
+ * `shell`: the target is a shell command, and a glob allow-rule never approves a
+ * compound one (`git *` must not run `git status && rm -rf ~`): that asks instead.
+ * `scope`: the OpenCode location whose configured rules apply.
  */
-export function evaluate(agentID: string | undefined, action: string, resource: string): Verdict {
+export function evaluate(
+  agentID: string | undefined,
+  action: string,
+  resource: string,
+  opts: { shell?: boolean; scope?: string } = {},
+): Verdict {
   const rules: BridgeRule[] = [
-    ...(agentID ? agents.get(agentID) ?? [] : []),
+    ...(agentID ? agents.get(ruleKey(opts.scope, agentID)) ?? [] : []),
     ...(agentID ? loadAlways()[agentID] ?? [] : []),
   ];
   const candidates = rules.filter((r) => r.action !== "*" && wildcard(action, r.action));
+  const compound = opts.shell === true && isCompoundCommand(resource);
   let verdict: Verdict = "ask";
   for (const r of candidates) {
-    if (wildcard(resource, r.resource)) verdict = r.effect;
+    if (!wildcard(resource, r.resource)) continue;
+    if (compound && r.effect === "allow" && /[*?]/.test(r.resource)) continue;
+    verdict = r.effect;
   }
   return verdict;
 }

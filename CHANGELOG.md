@@ -19,6 +19,28 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
   reaches the provider's agents through a process-global registry, since OpenCode may load the two
   as separate module instances.
 
+### Security
+
+- **Permission answers are read exactly.** OpenCode V2 hands the `question` answer back as text
+  (`"<question>"="<answer>"`), and the bridge searched that whole text for "allow once" / "always
+  allow". The question carries the command or path the agent asked about, so `echo "always allow"`
+  answered with **Deny** ran (and saved an always-rule). The answer is now read right after the exact
+  question asked and must equal one of the dialog's labels; anything else denies.
+- **ExitPlanMode with claude-agent-acp ≥ 0.112.** Approving the plan in the dialog rejected it (the
+  rendered answer never matched an option, so it went back to Claude as "feedback"), and an `allow`
+  rule for `ExitPlanMode` picked the first option the agent lists: auto mode, bypass permissions or
+  clear context. The agent's `exit-plan-*` ids are now known: a rule approves with "manually approve
+  edits", and the option you pick in the dialog is the one applied.
+- **"Always allow" for shell commands.** A chained, piped, substituted or redirected command
+  (`git status; curl … | sh`) is no longer offered "Always allow", and a glob rule such as `git *`
+  never approves one (it asks instead). For wrappers (`sudo`, `bash`, `python`, `npx`…) the rule is
+  the exact command, not `sudo *`.
+- **Rules match the real tool name, per project.** claude-agent-acp ≥ 0.112 titles a Bash request
+  with the command itself, so the rule key was the command's first word (`git`) instead of `Bash`; the
+  name now comes from the agent's `tool_call`. The rules of each OpenCode location are kept apart, so
+  two projects configuring the same agent differently no longer overwrite each other. `always.json`
+  is re-read when another OpenCode process changes it.
+
 ### Fixed
 
 - **Models announce their real context window.** The window came from models.dev, which doesn't

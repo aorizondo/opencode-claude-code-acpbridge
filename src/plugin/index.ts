@@ -237,6 +237,11 @@ export const ACPPlugin = Plugin.define({
   async setup(ctx) {
     const opts = (ctx.options ?? {}) as Record<string, any>;
     const providerId: string = opts.providerId ?? "acp";
+    // The OpenCode location this instance serves (one instance per project/directory). Its directory is
+    // the project's, unlike the server process' cwd, and it scopes the permission rules this instance
+    // publishes: two projects may configure the same agent id differently.
+    const locationDir: string | undefined = (ctx as any).location?.directory ? String((ctx as any).location.directory) : undefined;
+    const rulesScope = locationDir;
     let windowsTransform: { dispose(): Promise<void> } | undefined;
     let disposed = false;
     let stopWindows: (() => void) | undefined;
@@ -268,7 +273,8 @@ export const ACPPlugin = Plugin.define({
         // inputs' mtimes change (see listingState).
         const claudeCtrl = opts.claudeCode ?? {};
         const listCustomAgents = opts.claudeAgents !== false;
-        const cwd = opts.cwd ?? process.cwd();
+        // The project's directory: the server process may have been started anywhere.
+        const cwd = opts.cwd ?? locationDir ?? process.cwd();
         const configDir = claudeConfigDirOf(claudeCtrl, opts.env);
         const sources = listingSources(claudeCtrl);
         const modelKey = hash(JSON.stringify({ c: command, a: opts.args, cd: configDir, ce: claudeExecutable, v: 3 }));
@@ -413,7 +419,7 @@ export const ACPPlugin = Plugin.define({
                 // Publish the rules the permission bridge evaluates against (the
                 // user's `permissions` included). `action:"*"` defaults are ignored
                 // at evaluation time — see bridge-rules.ts.
-                publishAgentRules(name, item.permissions);
+                publishAgentRules(name, item.permissions, rulesScope);
               });
             }
             // The user's Claude Code agents: subagents with their own prompt and no model, so they
@@ -443,7 +449,7 @@ export const ACPPlugin = Plugin.define({
             // model), so the bridge needs every agent's rules — not just ours.
             const agentModels = new Map<string, ModelRef | undefined>();
             for (const item of editor.list()) {
-              if (!(String(item.id) in defs)) publishAgentRules(String(item.id), item.permissions);
+              if (!(String(item.id) in defs)) publishAgentRules(String(item.id), item.permissions, rulesScope);
               agentModels.set(String(item.id), item.model ? { ...item.model, providerID: String(item.model.providerID), id: String(item.model.id) } as ModelRef : undefined);
             }
             pairing.agentModels = agentModels;
@@ -502,6 +508,7 @@ export const ACPPlugin = Plugin.define({
         if (directory) event.options.ocDirectory = directory;
         event.options.ocSession = event.sessionID;
         event.options.ocAgent = String(event.agent);
+        if (rulesScope !== undefined) event.options.ocRulesScope = rulesScope;
         event.options.requestKind = kind;
         // Whether the agent can ask the user: the permission bridge needs `question`.
         event.options.hasQuestion = !!event.tools && "question" in event.tools;
