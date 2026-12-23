@@ -43,15 +43,39 @@ export interface CatalogModel {
 
 type Catalog = Record<string, CatalogModel>;
 
-/** OpenCode's copy of models.dev, dated by the file's mtime. */
-function openCodeCatalog(): { ts: number; data: Catalog } | null {
+/** OpenCode's copy of models.dev, last read: its date (the file's mtime) and Anthropic models. */
+let openCodeRead: { ts: number; data: Catalog | null } | null = null;
+
+/** OpenCode's copy, dated by its mtime. The file holds every provider (~5 MB, ~0.2 s to parse) and the
+ *  plugin sets up once per project: it is parsed once per version of the file, and not at all while
+ *  the plugin's own copy is at least as fresh (see freshestCopy). */
+function openCodeCatalog(ts: number): { ts: number; data: Catalog } | null {
+  if (openCodeRead?.ts !== ts) {
+    let data: Catalog | null = null;
+    try {
+      const anth = JSON.parse(readFileSync(OPENCODE_CACHE, "utf8"))?.anthropic?.models;
+      data = anth && Object.keys(anth).length ? anth : null;
+    } catch { /* unreadable: as if absent */ }
+    openCodeRead = { ts, data };
+  }
+  return openCodeRead.data ? { ts, data: openCodeRead.data } : null;
+}
+
+function openCodeDate(): number | null {
   try {
-    if (!existsSync(OPENCODE_CACHE)) return null;
-    const anth = JSON.parse(readFileSync(OPENCODE_CACHE, "utf8"))?.anthropic?.models;
-    return anth && Object.keys(anth).length ? { ts: statSync(OPENCODE_CACHE).mtimeMs, data: anth } : null;
+    return existsSync(OPENCODE_CACHE) ? statSync(OPENCODE_CACHE).mtimeMs : null;
   } catch {
     return null;
   }
+}
+
+/** The fresher of OpenCode's copy and the plugin's own, comparing dates before reading the big one. */
+function freshestCopy(): { ts: number; data: Catalog } | null {
+  const ownCopy = readCacheDated<Catalog>("models-dev.json");
+  const own = ownCopy && Object.keys(ownCopy.data).length ? ownCopy : null;
+  const ocDate = openCodeDate();
+  if (ocDate === null || (own && own.ts >= ocDate)) return own;
+  return openCodeCatalog(ocDate) ?? own;
 }
 
 let refreshing: Promise<Catalog | null> | null = null;
@@ -97,10 +121,7 @@ function within<T>(p: Promise<T>, ms: number): Promise<T | null> {
  * setup, before the provider registers. `wait` (the CLI) waits for the download instead.
  */
 export async function loadAnthropicCatalog(opts: { wait?: boolean } = {}): Promise<Catalog> {
-  const own = readCacheDated<Catalog>("models-dev.json");
-  const best = [openCodeCatalog(), own && Object.keys(own.data).length ? own : null]
-    .filter((c): c is { ts: number; data: Catalog } => !!c)
-    .sort((a, b) => b.ts - a.ts)[0];
+  const best = freshestCopy();
   if (best && Date.now() - best.ts <= TTL) return best.data;
   if (opts.wait) return (await refreshCatalog()) ?? best?.data ?? {};
   if (best) {

@@ -112,3 +112,26 @@ test("catalog: a failed download keeps the old copy and is not retried on every 
     fail = false;
   }
 });
+
+test("catalog: OpenCode's ~5 MB copy is parsed once per version, and not at all when ours is fresher", async () => {
+  mkdirSync(join(process.env.HOME, ".cache", "opencode"), { recursive: true });
+  const hourAgo = new Date(Date.now() - 3600_000);
+  writeFileSync(OWN_CACHE, JSON.stringify({ ts: LONG_AGO - 86400_000, data: OLD })); // older than OpenCode's
+  writeFileSync(OPENCODE_CACHE, JSON.stringify({ anthropic: { models: { "claude-fable-5-2": NEW["claude-fable-5-2"] } } }));
+  utimesSync(OPENCODE_CACHE, hourAgo, hourAgo);
+  assert.ok((await loadAnthropicCatalog())["claude-fable-5-2"], "OpenCode's copy, the fresher one");
+  // Same date, other content: the parsed copy is reused (every project's setup used to parse it again).
+  writeFileSync(OPENCODE_CACHE, JSON.stringify({ anthropic: { models: { "claude-opus-5-6": NEW["claude-opus-5-6"] } } }));
+  utimesSync(OPENCODE_CACHE, hourAgo, hourAgo);
+  const reused = await loadAnthropicCatalog();
+  assert.ok(reused["claude-fable-5-2"] && !reused["claude-opus-5-6"], "not parsed again for the same version");
+  // A newer version is read.
+  const now = new Date();
+  utimesSync(OPENCODE_CACHE, now, now);
+  assert.ok((await loadAnthropicCatalog())["claude-opus-5-6"], "a new version is read");
+  // Ours fresher: OpenCode's file isn't read at all, even if it is garbage.
+  writeFileSync(OPENCODE_CACHE, "{ not json");
+  utimesSync(OPENCODE_CACHE, hourAgo, hourAgo);
+  writeFileSync(OWN_CACHE, JSON.stringify({ ts: Date.now(), data: NEW }));
+  assert.equal((await loadAnthropicCatalog())["claude-haiku-5-5"]?.id, "claude-haiku-5-5");
+});

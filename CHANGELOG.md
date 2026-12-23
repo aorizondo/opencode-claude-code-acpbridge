@@ -8,6 +8,14 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **The models.dev catalogue costs ~2 ms per project instead of ~230 ms.** Picking the fresher of
+  OpenCode's copy and the plugin's own parsed OpenCode's file (~5 MB, every provider) on every
+  project's setup, even when the plugin's own copy won — about 0.2 s per open project before its
+  models could show. Their dates are compared first, OpenCode's copy is parsed only when it is the
+  fresher one, and once per version of the file for the whole process.
+
 ## [0.19.2] — 2026-12-22
 
 ### Changed
