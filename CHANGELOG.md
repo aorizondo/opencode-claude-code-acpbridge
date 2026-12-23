@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.19.3] — 2026-12-22
+
 ### Changed
 
 - **The models.dev catalogue costs ~2 ms per project instead of ~230 ms.** Picking the fresher of
