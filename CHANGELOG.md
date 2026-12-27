@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-27
+
 ### Added
 
 - **OpenCode follows when Claude Code switches models by itself** (`followModelSwitch`, default
