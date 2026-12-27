@@ -18,7 +18,7 @@ import { claudeAgentDefs, exclusiveMode, pairTarget, subagentDecision, isProvide
 import { agentFiles, listingState, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
 import { buildClaudeCodeOptions, claudeConfigDirOf, listingSources } from "../acp/claude-config.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
-import { contextWindowListeners, liveOrchestrators } from "../provider/model.js";
+import { contextWindowListeners, liveOrchestrators, modelSwitchListeners, type ModelSwitch } from "../provider/model.js";
 
 import { logger } from "../log.js";
 import { compatibilityWarnings, duplicateWarning } from "./compat.js";
@@ -110,7 +110,7 @@ function ownVersion(here: string): string | undefined {
 
 /** Strip plugin-only keys; the rest are the provider/agent options passed to the factory. */
 function providerOptions(opts: Record<string, any>): Record<string, any> {
-  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, stripEnvironment: _se, claudeAgents: _ca, contextWindows: _cw, titleFromModel: _tm, ...rest } = opts;
+  const { name: _n, npm: _npm, providerId: _p, models: _m, agents: _a, agentModel: _am, pairModels: _pm, memoryAccess: _ma, stripEnvironment: _se, claudeAgents: _ca, contextWindows: _cw, followModelSwitch: _fs, titleFromModel: _tm, ...rest } = opts;
   return rest;
 }
 
@@ -273,6 +273,7 @@ export const ACPPlugin = Plugin.define({
     let windowsTransform: { dispose(): Promise<void> } | undefined;
     let disposed = false;
     let stopWindows: (() => void) | undefined;
+    let stopFollowing: (() => void) | undefined;
     const agentOptions = new Map<string, Record<string, any>>();
     // Model ↔ agent pairing (see pairing.ts). Off with `pairModels: false`, and inert
     // until our agents are registered (a manually declared provider has none).
@@ -449,6 +450,28 @@ export const ACPPlugin = Plugin.define({
           };
           contextWindowListeners().add(onWindow);
           stopWindows = () => { clearTimeout(reloadTimer); contextWindowListeners().delete(onWindow); };
+        }
+
+        // Claude Code can leave a session's model by itself (`followModelSwitch`, default on): its
+        // safeguards decline a request and it goes on with a fallback for the rest of the session. The
+        // OpenCode session is moved to the model that really runs, so the picker, the prompt's "Your
+        // Model", the costs and the context window are that one's. Only from the model it left: one
+        // picked meanwhile is the user's.
+        if (opts.followModelSwitch !== false) {
+          const listed = new Map(models.map((m) => [String(m.id), m]));
+          const follow = async ({ sessionID, from, to }: ModelSwitch): Promise<boolean> => {
+            const target = listed.get(to);
+            if (disposed || !target) return false;
+            const current: any = (await ctx.session.get({ sessionID: sessionID as any }))?.model;
+            if (current && (String(current.providerID) !== providerId || String(current.id) !== from)) return false;
+            const variant = current?.variant && target.variants?.some((v) => String(v.id) === String(current.variant)) ? String(current.variant) : undefined;
+            const model = refString({ providerID: providerId, id: to, ...(variant ? { variant } : {}) });
+            await ctx.session.switchModel({ sessionID: sessionID as any, model: Model.Ref.parse(model) });
+            log.note(`session ${sessionID} moved from ${providerId}/${from} to ${model}: Claude Code switched models by itself`);
+            return true;
+          };
+          modelSwitchListeners().add(follow);
+          stopFollowing = () => modelSwitchListeners().delete(follow);
         }
 
         // The user's Claude Code agents (`claudeAgents`, default on): the ones the agent lists, read
@@ -930,6 +953,7 @@ export const ACPPlugin = Plugin.define({
       disposed = true;
       closed.abort();
       stopWindows?.();
+      stopFollowing?.();
       clearTimeout(duplicateCheck);
       for (const timer of pending.values()) clearTimeout(timer);
       pending.clear();

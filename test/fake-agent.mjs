@@ -71,6 +71,10 @@ class McpClient {
  *  lazyTools (default false): on `tools/list_changed` the agent does not re-fetch the list;
  *  the test calls `listTools(sid)` itself.
  */
+const modelOptions = (currentValue) => [
+  { id: "model", name: "Model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] },
+];
+
 export function createFakeAgent(opts = {}) {
   const queueing = opts.promptQueueing ?? true;
   const events = new Queue();
@@ -116,8 +120,10 @@ export function createFakeAgent(opts = {}) {
       const s = await openSession(`s${++seq}`, params, "newSession");
       return {
         sessionId: s.id,
-        models: { currentModelId: "fake", availableModels: [] },
+        models: { currentModelId: "fake", availableModels: opts.availableModels ?? [] },
         ...(opts.effort ? { configOptions: [{ id: "effort", type: "select", currentValue: opts.effort, options: [] }] } : {}),
+        // modelOption: the model is a config option the agent answers with (claude-agent-acp ≥ 0.99).
+        ...(opts.modelOption ? { configOptions: modelOptions("default") } : {}),
       };
     },
     async unstable_resumeSession(params) {
@@ -131,10 +137,13 @@ export function createFakeAgent(opts = {}) {
       return { sessionId: s.id };
     },
     async setSessionMode(params) { emit({ type: "setMode", ...params }); return {}; },
-    async setSessionConfigOption(params) { emit({ type: "setConfig", ...params }); return { configOptions: [] }; },
+    async setSessionConfigOption(params) {
+      emit({ type: "setConfig", ...params });
+      return { configOptions: opts.modelOption && params.configId === "model" ? modelOptions(params.value) : [] };
+    },
     async unstable_setSessionModel(params) {
       // noSetModel: claude-agent-acp ≥ 0.99, where the model is only a config option.
-      if (opts.noSetModel) throw RequestError.methodNotFound("session/set_model");
+      if (opts.noSetModel || opts.modelOption) throw RequestError.methodNotFound("session/set_model");
       emit({ type: "setModel", ...params });
       return {};
     },
@@ -229,6 +238,8 @@ export function createFakeAgent(opts = {}) {
     chunk: (sid, text) => update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
     thought: (sid, text) => update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } }),
     modeUpdate: (sid, modeId) => update(sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }),
+    /** Claude Code switched the session's model by itself (safeguards fallback, `/model` as a prompt). */
+    modelSwitch: (sid, model) => update(sid, { sessionUpdate: "config_option_update", configOptions: modelOptions(model) }),
     usage: (sid, used, size = 200000) => update(sid, { sessionUpdate: "usage_update", used, size }),
     toolUpdate: (sid, u) => update(sid, u),
     /** MCP tools/call through the provider's runtime → resolves with the CallToolResult. */

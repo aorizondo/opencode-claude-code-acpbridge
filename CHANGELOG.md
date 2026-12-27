@@ -8,6 +8,24 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode follows when Claude Code switches models by itself** (`followModelSwitch`, default
+  `true`). When its safeguards decline a request, Claude Code goes on with a fallback model for the
+  rest of the session (Sonnet 5.6 → Sonnet 5, Opus 5.5 → Opus 4.8), also in the middle of a turn.
+  The agent reported it (`config_option_update`) and the bridge ignored it: OpenCode kept showing,
+  costing and describing to Claude ("Your Model") the model it had left. Its session is now moved to
+  the one that runs, with the same effort variant when it has it, and a restart resumes on it.
+  Picking the old model again goes back to it; a model picked meanwhile is left alone. A `/model`
+  typed as a prompt is followed too.
+
+### Fixed
+
+- **The fallback's context window was learned for the model that was left** (`contextWindows`), and
+  kept on disk. It is stored for the model that ran.
+- **The bridge no longer forces the old model back** when it re-opens or forks a session that Claude
+  Code moved to a fallback, which got the same request declined again.
+
 ## [0.19.3] — 2026-12-22
 
 ### Changed

@@ -186,6 +186,15 @@ interface TurnState {
   /** Model last applied with session/set_model: switching opus ↔ sonnet keeps the
    *  session (and its transcript) instead of spawning another agent. */
   appliedModel?: string;
+  /** The agent's own `model` option as it last reported it: a change the bridge didn't ask for
+   *  is Claude Code switching by itself (see `onAgentModel`). */
+  agentModel?: string;
+  /** A model change of ours is on its way: the agent's report of it is no switch. */
+  settingModel?: boolean;
+  /** Claude Code left the requested model by itself: `from` as OpenCode asks for it, `to` as the
+   *  session runs. `followed`: OpenCode's session was moved to `to`, so asking for `from` again is
+   *  the user's choice; until then it only means OpenCode doesn't know. */
+  modelSwitch?: { from?: string; to: string; followed: boolean };
   /** OpenCode model id of the latest turn: the window Claude Code reports belongs to it. */
   ocModel?: string;
   /** A `usage_update.size` arrived since the latest prompt was sent (see `reportContextWindow`). */
@@ -644,11 +653,13 @@ export function pairingError(agent: unknown, modelId: string): APICallError {
   });
 }
 
-/** Current value of the session's `effort` config option, as new/resume report it. */
-function effortOption(res: any): string | undefined {
-  const opt = (res?.configOptions ?? []).find((o: any) => o?.id === "effort");
+/** Current value of a session config option (`effort`, `model`), as new/resume and updates report it. */
+function configOption(res: any, id: string): string | undefined {
+  const options = res?.configOptions;
+  const opt = Array.isArray(options) ? options.find((o: any) => o?.id === id) : undefined;
   return typeof opt?.currentValue === "string" ? opt.currentValue : undefined;
 }
+const effortOption = (res: any) => configOption(res, "effort");
 
 /** What `restart()` stopped. */
 export interface RestartReport {
@@ -679,6 +690,30 @@ export function contextWindowListeners(): Set<(modelId: string, size: number) =>
 }
 function reportContextWindow(modelId: string, size: number) {
   for (const fn of contextWindowListeners()) { try { fn(modelId, size); } catch { /* listener's problem */ } }
+}
+
+/** Claude Code moved a session to another model by itself: its safeguards declined a request and it
+ *  went on with a fallback (Sonnet 5.6 → Sonnet 5), or a `/model` was typed as a prompt. */
+export interface ModelSwitch {
+  /** OpenCode session. */
+  sessionID: string;
+  /** Model id OpenCode asked for, and the one the session runs on from now on. */
+  from: string;
+  to: string;
+}
+/** Who moves OpenCode's session to the model Claude Code went on with (the plugin's
+ *  `followModelSwitch`): true when it did. Process-global for the same reason as the orchestrators. */
+const SWITCH_LISTENERS = Symbol.for("opencode-claude-code-acpbridge.modelSwitchListeners");
+export function modelSwitchListeners(): Set<(change: ModelSwitch) => Promise<boolean>> {
+  const g = globalThis as any;
+  return (g[SWITCH_LISTENERS] ??= new Set());
+}
+/** One listener per open project: the first that moves the session ends it. */
+async function reportModelSwitch(change: ModelSwitch): Promise<boolean> {
+  for (const fn of [...modelSwitchListeners()]) {
+    try { if (await fn(change)) return true; } catch { /* listener's problem */ }
+  }
+  return false;
 }
 
 /** A turn failed by `/restart-acp`: non-retryable (OpenCode >= 2.1 retries anything it can't
@@ -1178,6 +1213,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let sessionId: string | undefined;
     let replayFull = true;
     let defaultEffort: string | undefined;
+    let agentModel: string | undefined;
     let carriedCps: Checkpoint[] = [];
     // The registry's `sysHash` of a plain resume (not a fork: a fork is cut at a checkpoint, and
     // the stored hash describes the latest state): the operator's instructions it holds.
@@ -1217,6 +1253,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           carriedCps = resumeCps;
           seedSysHash = typeof po.resumeSysHash === "string" ? po.resumeSysHash : undefined;
           defaultEffort = effortOption(resumed);
+          agentModel = configOption(resumed, "model");
           dbg(`resume ${resumeId} (oc=${ocSession ?? "?"}) — no history replay`);
         } catch (e) {
           dbg(`resume ${resumeId} failed (${errorText(e)}) — fresh session`);
@@ -1247,6 +1284,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
             resumeLen = cp.at;
             carriedCps = resumeCps.filter((c) => c.at < cp.at);
             defaultEffort = effortOption(forked);
+            agentModel = configOption(forked, "model");
             this.decide(options, { decision: "smart-revert", session: sessionId, at: cp.at, uuid: cp.uuid, from: cp.sid, source: "registry" });
             note(`session ${cp.sid} → fork ${sessionId} (revert after a restart, context kept) — resumable with: claude --resume ${sessionId}`);
           } catch (e) {
@@ -1273,6 +1311,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       }
       sessionId = session.sessionId;
       defaultEffort = effortOption(session);
+      agentModel = configOption(session, "model");
       dbg(`model=${session.models?.currentModelId ?? "?"} (requested: ${ctrl.model ?? "default"}, mode: ${ctrl.mode ?? "default"}, effort: ${ctrl.effort ?? "default"}) — tools(${tools.length})`);
     }
 
@@ -1303,6 +1342,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       rulesScope: typeof po.ocRulesScope === "string" ? po.ocRulesScope : undefined,
       isChild: isChildCall(options),
       defaultEffort,
+      agentModel,
       resumed: !replayFull,
       sysHash: seedSysHash,
       // Resume path: carry the persisted snapshot over so the registry keeps a
@@ -1506,6 +1546,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       t.appliedMode = undefined; // re-applied on the fork by applySessionConfig
       t.appliedEffort = undefined;
       t.appliedModel = undefined;
+      t.agentModel = configOption(res, "model");
       t.resync = false; // a fork is a new agent process: nothing of the old one is queued
       host.onToolCall((c) => this.onToolCall(t, c));
       host.onToolCancelled((id) => this.onToolCancelled(t, id));
@@ -1529,7 +1570,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   ): (why: string) => Promise<boolean> {
     return async (why) => {
       if (!(await this.reopenInPlace(t, ctrl, tools, prompt, cfgKey, why))) return false;
-      await this.applySessionConfig(t, ctrl);
+      // `ctrl` is the turn's request, made before Claude Code may have switched models in it.
+      await this.applySessionConfig(t, ctrl, t.modelSwitch?.to);
       return true;
     };
   }
@@ -1575,6 +1617,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       t.appliedMode = undefined; // re-applied on the new process by applySessionConfig
       t.appliedEffort = undefined;
       t.appliedModel = undefined;
+      t.agentModel = configOption(res, "model");
       t.defaultEffort = effortOption(res) ?? t.defaultEffort;
       t.resync = false;
       host.onToolCall((c) => this.onToolCall(t, c));
@@ -1974,7 +2017,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // really used (`result.modelUsage[].contextWindow`): the plugin announces it to OpenCode.
     // Only a size the agent sent for THIS prompt (its last one follows the turn's result, with the
     // window Claude Code really used): a seed from the session's opening may be a placeholder.
-    if (!t.aborted && resp && resp.stopReason !== "cancelled" && t.sizeThisPrompt && t.contextSize && t.ocModel) reportContextWindow(t.ocModel, t.contextSize);
+    if (!t.aborted && resp && resp.stopReason !== "cancelled" && t.sizeThisPrompt && t.contextSize) {
+      // Of the model that ran: Claude Code may have left the requested one (see `onAgentModel`).
+      const ran = t.modelSwitch?.to ?? t.ocModel;
+      if (ran) reportContextWindow(ran, t.contextSize);
+    }
     if (!t.controller) {
       // Finished while detached. After an abort that's just the cancellation landing;
       // otherwise keep it, so the next stream of this turn can still be finished.
@@ -2406,9 +2453,52 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       case "tool_call_update":
         if (!t.aborted) this.onNativeTool(t, update);
         break;
+      case "config_option_update":
+        this.onAgentModel(t, configOption(update, "model"));
+        break;
       default:
         break;
     }
+  }
+
+  /** The agent reported its `model` option. When the bridge didn't ask for the change, Claude Code
+   *  switched by itself — its safeguards declined a request and it goes on with a fallback model for
+   *  the rest of the session — and OpenCode still shows, bills and asks for the old one. The session
+   *  stays where Claude Code put it (forcing the old model back would be declined again, turn after
+   *  turn) and OpenCode's session is moved to it, unless the user picked something else meanwhile. */
+  private onAgentModel(t: TurnState, now: string | undefined) {
+    if (!now) return;
+    const before = t.agentModel ?? t.appliedModel;
+    t.agentModel = now;
+    if (t.settingModel || now === before) return;
+    // Until OpenCode follows it keeps asking for the model of its first request.
+    const from = t.modelSwitch && !t.modelSwitch.followed ? t.modelSwitch.from : t.appliedModel;
+    t.appliedModel = now;
+    // The window reported so far was the previous model's.
+    t.contextSize = undefined;
+    t.sizeThisPrompt = false;
+    note(`session ${t.sessionId}: Claude Code switched models by itself: ${before ?? "?"} → ${now}`);
+    if (now === from) { t.modelSwitch = undefined; return; }
+    const change = { from, to: now, followed: false };
+    t.modelSwitch = change;
+    // Not for a tool-less side call (title, summary): it shares the conversation's id but not its
+    // Claude Code session. Nor with `claudeCode.model`, which decides whatever OpenCode shows.
+    if (!t.ocSession || !t.ocModel || t.key.endsWith(":notools") || this.config.claudeCode?.model) return;
+    void reportModelSwitch({ sessionID: t.ocSession, from: t.ocModel, to: now }).then((followed) => {
+      if (!followed || t.modelSwitch !== change) return;
+      change.followed = true;
+      t.ocModel = now;
+    });
+  }
+
+  /** The model a request runs on: what it asks for, except when that is the model Claude Code left
+   *  by itself and OpenCode was not told (see `modelSwitch`). */
+  private requestedModel(t: TurnState, ctrl: ClaudeCodeControl): string | undefined {
+    const change = t.modelSwitch;
+    if (!change || !ctrl.model) return ctrl.model;
+    if (ctrl.model === change.from && !change.followed) return change.to;
+    t.modelSwitch = undefined;
+    return ctrl.model;
   }
 
   /** Native Claude Code tools run INSIDE the agent: OpenCode never sees them, so after a
@@ -2572,31 +2662,37 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** session/set_model, or — claude-agent-acp ≥ 0.99 dropped it ("Method not found") —
-   *  the `model` config option, which takes the same ids. Learned once per connection. */
-  private async setModel(sessionId: string, modelId: string): Promise<void> {
+   *  the `model` config option, which takes the same ids. Learned once per connection.
+   *  Resolves to the option's value afterwards, when the agent answers with it. */
+  private async setModel(sessionId: string, modelId: string): Promise<string | undefined> {
     if (!this.modelByConfig) {
       try {
         await this.conn.unstable_setSessionModel({ sessionId, modelId });
-        return;
+        return undefined;
       } catch (e: any) {
         if (e?.code !== -32601) throw e;
         this.modelByConfig = true;
       }
     }
-    await this.conn.setSessionConfigOption({ sessionId, configId: "model", value: modelId });
+    return configOption(await this.conn.setSessionConfigOption({ sessionId, configId: "model", value: modelId }), "model");
   }
 
-  /** Apply runtime config (mode/effort) to a live ACP session via set_mode/set_config_option. */
-  private async applySessionConfig(t: TurnState, ctrl: ClaudeCodeControl): Promise<void> {
-    if (ctrl.model && ctrl.model !== t.appliedModel) {
+  /** Apply runtime config (model/mode/effort) to a live ACP session via set_mode/set_config_option.
+   *  `running`: the model the session is on, for a recovery inside a turn (not a new request). */
+  private async applySessionConfig(t: TurnState, ctrl: ClaudeCodeControl, running?: string): Promise<void> {
+    const model = running ?? this.requestedModel(t, ctrl);
+    if (model && model !== t.appliedModel) {
+      t.settingModel = true;
       try {
-        await this.setModel(t.sessionId, ctrl.model);
-        t.appliedModel = ctrl.model;
+        t.agentModel = await this.setModel(t.sessionId, model) ?? model;
+        t.appliedModel = model;
         // The previous model's window must not be reported for this one (see reportContextWindow).
         t.contextSize = undefined;
-        dbg(`model → ${ctrl.model}`);
+        dbg(`model → ${model}`);
       } catch (e) {
-        note(`warning: could not apply model ${ctrl.model} (${errorText(e)})`);
+        note(`warning: could not apply model ${model} (${errorText(e)})`);
+      } finally {
+        t.settingModel = false;
       }
     }
     // A CHANGED request (the user reselected the plan agent) overrides a mode the agent

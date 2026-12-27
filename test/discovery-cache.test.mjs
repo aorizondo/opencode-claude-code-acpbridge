@@ -22,7 +22,7 @@ function hash(s) {
   return (h >>> 0).toString(36);
 }
 
-function setupPlugin({ options = {}, env = {}, added = [], model }) {
+function setupPlugin({ options = {}, env = {}, added = [], model, session }) {
   const disposable = () => ({ dispose: async () => {} });
   const store = new Map([["build", { id: "build", name: "build", permissions: [], mode: "primary" }]]);
   const editorFor = {
@@ -44,6 +44,7 @@ function setupPlugin({ options = {}, env = {}, added = [], model }) {
     session: {
       hook: async () => disposable(),
       get: async () => ({ location: { directory: "/work/app" } }),
+      ...session,
     },
     event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
     permission: { hook: async () => disposable() },
@@ -164,6 +165,47 @@ test("context windows: a reported window is cached, applied by the model transfo
     await cleanup();
   }
   assert.equal([...contextWindowListeners()].length, 0, "listener removed on dispose");
+});
+
+test("followModelSwitch: OpenCode's session is moved to the model Claude Code went on with", async () => {
+  const { modelSwitchListeners } = await import("../dist/provider/model.js");
+  const dir = join(root, `config-${seq++}`);
+  const command = process.execPath;
+  const args = [join(root, "unused.mjs")];
+  const claude = "/bin/true";
+  const cacheDir = join(homedir(), ".acp-model-provider");
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(join(cacheDir, "discovery.json"), JSON.stringify({
+    ts: Date.now(), key: hash(JSON.stringify({ c: command, a: args, cd: dir, ce: claude, v: 3, b: process.env.ANTHROPIC_BASE_URL })),
+    data: { models: [{ id: "sonnet", name: "Sonnet 5.6" }, { id: "claude-sonnet-5", name: "Sonnet 5" }], modes: [], promptCaps: {}, agentVersion: "0.112.0" },
+  }));
+  const options = { command, args, claudeExecutable: claude, claudeAgents: false, claudeCode: { configDir: dir } };
+  const switched = [];
+  const picked = { ses_a: { providerID: "acp", id: "sonnet", variant: "high" }, ses_b: { providerID: "acp", id: "opus" }, ses_c: { providerID: "openrouter", id: "sonnet" } };
+  const session = {
+    get: async ({ sessionID }) => ({ model: picked[sessionID], location: { directory: "/work/app" } }),
+    switchModel: async ({ sessionID, model }) => { switched.push([String(sessionID), `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`]); },
+  };
+  const tell = async (sessionID, to = "claude-sonnet-5") => {
+    const answers = [];
+    for (const fn of modelSwitchListeners()) answers.push(await fn({ sessionID, from: "sonnet", to }));
+    return answers;
+  };
+
+  const cleanup = await setupPlugin({ options, session });
+  try {
+    assert.deepEqual(await tell("ses_a"), [true]);
+    assert.deepEqual(switched, [["ses_a", "acp/claude-sonnet-5#high"]], "same effort variant");
+    assert.deepEqual(await tell("ses_b"), [false], "another model picked meanwhile");
+    assert.deepEqual(await tell("ses_c"), [false], "another provider");
+    assert.deepEqual(await tell("ses_a", "claude-unlisted-1"), [false], "a model OpenCode doesn't list");
+    assert.deepEqual(await tell("ses_new"), [true], "a session on its agent's default model");
+    assert.equal(switched.length, 2);
+  } finally { await cleanup(); }
+  assert.equal(modelSwitchListeners().size, 0, "listener removed on dispose");
+
+  const off = await setupPlugin({ options: { ...options, followModelSwitch: false }, session });
+  try { assert.equal(modelSwitchListeners().size, 0); } finally { await off(); }
 });
 
 test("pairing watcher: a Claude Code agent picked on another model is moved to acp (session events)", async () => {
