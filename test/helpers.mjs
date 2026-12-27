@@ -12,6 +12,7 @@ process.env.ACP_RECORD = mkdtempSync(join(tmpdir(), "acp-test-rec-"));
 delete process.env.ACP_HISTORY_MODE;
 
 const { ACPOrchestratorModel, ACPModelView } = await import("../dist/provider/model.js");
+const { recorded } = await import("../dist/provider/recorder.js");
 export { ACPModelView };
 
 export { createFakeAgent };
@@ -76,7 +77,8 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Decisions the provider recorded for one conversation (ACP_RECORD). */
 export async function decisions(conv) {
-  await sleep(30); // recording is fire-and-forget
+  await sleep(30); // the turn may still be deciding
+  await recorded();
   const f = join(process.env.ACP_RECORD, `${conv}.jsonl`);
   if (!existsSync(f)) return [];
   return readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.kind === "decision");

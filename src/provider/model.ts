@@ -195,6 +195,8 @@ interface TurnState {
    *  session runs. `followed`: OpenCode's session was moved to `to`, so asking for `from` again is
    *  the user's choice; until then it only means OpenCode doesn't know. */
   modelSwitch?: { from?: string; to: string; followed: boolean };
+  /** OpenCode being moved after the switches so far (see `onAgentModel`). */
+  following?: Promise<void>;
   /** OpenCode model id of the latest turn: the window Claude Code reports belongs to it. */
   ocModel?: string;
   /** A `usage_update.size` arrived since the latest prompt was sent (see `reportContextWindow`). */
@@ -2484,10 +2486,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // Not for a tool-less side call (title, summary): it shares the conversation's id but not its
     // Claude Code session. Nor with `claudeCode.model`, which decides whatever OpenCode shows.
     if (!t.ocSession || !t.ocModel || t.key.endsWith(":notools") || this.config.claudeCode?.model) return;
-    void reportModelSwitch({ sessionID: t.ocSession, from: t.ocModel, to: now }).then((followed) => {
-      if (!followed || t.modelSwitch !== change) return;
-      change.followed = true;
+    const sessionID = t.ocSession;
+    // One at a time: a second fallback starts from where the first one left OpenCode.
+    t.following = (t.following ?? Promise.resolve()).then(async () => {
+      if (!t.ocModel || !(await reportModelSwitch({ sessionID, from: t.ocModel, to: now }))) return;
       t.ocModel = now;
+      if (t.modelSwitch === change) change.followed = true;
+      // Switched again meanwhile: this is the model OpenCode asks for from now on.
+      else if (t.modelSwitch && !t.modelSwitch.followed) t.modelSwitch.from = now;
     });
   }
 

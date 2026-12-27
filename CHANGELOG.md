@@ -25,6 +25,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 - **The fallback's context window was learned for the model that was left** (`contextWindows`), and
   kept on disk. It is stored for the model that ran.
+- **`ACP_RECORD` writes its lines in order.** Two decisions recorded close together were written at
+  the same time and could land swapped in the file.
 - **The bridge no longer forces the old model back** when it re-opens or forks a session that Claude
   Code moved to a fallback, which got the same request declined again.
 

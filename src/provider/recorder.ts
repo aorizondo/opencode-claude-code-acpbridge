@@ -5,7 +5,8 @@
 //
 // One JSONL file per conversation. Large payloads are truncated deterministically so
 // the same text always yields the same fingerprint; binary data is replaced by its size.
-import { appendFile, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const DIR = process.env.ACP_RECORD || "";
@@ -13,6 +14,10 @@ const TEXT_CAP = 4000;
 const OUTPUT_CAP = 300;
 
 let dirReady = false;
+/** One write after another: two at once can land in either order. */
+let writes: Promise<void> = Promise.resolve();
+/** Resolves once everything recorded so far is on disk. */
+export const recorded = (): Promise<void> => writes;
 
 export const recording = (): boolean => !!DIR;
 
@@ -58,6 +63,7 @@ export function record(conv: string, entry: Record<string, unknown>): void {
   try {
     if (!dirReady) { mkdirSync(DIR, { recursive: true }); dirReady = true; }
     const file = join(DIR, `${conv.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
-    appendFile(file, JSON.stringify({ ts: Date.now(), ...entry }) + "\n", () => {});
+    const line = JSON.stringify({ ts: Date.now(), ...entry }) + "\n";
+    writes = writes.then(() => appendFile(file, line)).catch(() => { /* recording is best-effort */ });
   } catch { /* recording is best-effort */ }
 }

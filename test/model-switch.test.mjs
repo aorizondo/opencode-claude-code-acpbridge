@@ -11,10 +11,14 @@ const S = sys("S");
 const setsModel = (e) => e.configId === "model";
 
 /** One session on `sonnet`, its first turn open. `follow`: what the plugin's listener answers. */
-async function open({ follow, session, claudeCode, tools } = {}) {
+async function open({ follow, session, claudeCode, tools, slow = 0 } = {}) {
   const { agent, model: core, done } = setup({ agent: { modelOption: true }, claudeCode });
   const changes = [];
-  const listener = async (change) => { changes.push(change); return follow; };
+  const listener = async (change) => {
+    changes.push(change);
+    if (slow) await sleep(slow);
+    return typeof follow === "function" ? follow(change) : follow;
+  };
   modelSwitchListeners().add(listener);
   const view = (id) => new ACPModelView(core, id);
   const r = run(view("sonnet"), opts([S, user("uno")], { session, ...(tools ? { tools } : {}) }));
@@ -103,7 +107,7 @@ test("model switch in the middle of a turn: the tool loop goes on in the same se
     assert.ok(toolCall);
     // The next step already comes with the model OpenCode was moved to.
     await s.agent.modelSwitch(s.sid, "claude-sonnet-5");
-    await sleep(20);
+    for (let i = 0; i < 100 && !s.changes.length; i++) await sleep(20);
     assert.equal(s.changes.length, 1);
     const r2 = run(s.view("claude-sonnet-5"), opts([S, user("uno"), asst(call(toolCall.toolCallId, "read", { path: "a" })), result(toolCall.toolCallId, "read", "A")], { session: "ses_ms5" }));
     assert.match(JSON.stringify(await pending), /A/);
@@ -113,14 +117,29 @@ test("model switch in the middle of a turn: the tool loop goes on in the same se
   } finally { s.close(); }
 });
 
-test("model switch: a second fallback starts from where OpenCode is", async () => {
-  const s = await open({ follow: true, session: "ses_ms6" });
+test("model switch: a second fallback, before OpenCode followed the first, starts from where it left it", async () => {
+  const s = await open({ follow: true, session: "ses_ms6", slow: 80 });
   try {
     await s.agent.modelSwitch(s.sid, "claude-sonnet-5");
-    await sleep(20);
     await s.agent.modelSwitch(s.sid, "claude-opus-4-8");
     await s.end(s.r);
+    for (let i = 0; i < 100 && s.changes.length < 2; i++) await sleep(20);
     assert.deepEqual(s.changes.map((c) => [c.from, c.to]), [["sonnet", "claude-sonnet-5"], ["claude-sonnet-5", "claude-opus-4-8"]]);
+  } finally { s.close(); }
+});
+
+test("model switch: OpenCode followed the first fallback but can't the second: it stays on the second", async () => {
+  const s = await open({ follow: (c) => c.to === "claude-sonnet-5", session: "ses_ms9", slow: 40 });
+  try {
+    await s.agent.modelSwitch(s.sid, "claude-sonnet-5");
+    await s.agent.modelSwitch(s.sid, "claude-unlisted-1");
+    await s.end(s.r);
+    for (let i = 0; i < 100 && s.changes.length < 2; i++) await sleep(20);
+    await sleep(80);
+    const r2 = run(s.view("claude-sonnet-5"), opts(turn("uno", "dos"), { session: "ses_ms9" }));
+    await s.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(await s.agent.none("setConfig"), null);
+    await s.end(r2);
   } finally { s.close(); }
 });
 
