@@ -48,7 +48,7 @@ import { addAlwaysRule, evaluate as evaluateBridge, isCompoundCommand } from "..
 import { DEBUG, logger } from "../log.js";
 import { record, recording, sanitizePrompt } from "./recorder.js";
 import {
-  anchorsHash, anchorsOf, classifyAnchors, endsWithBridgeNotice, bridgeNoticeText, classifyHistory, firstUserText, hashText, historyOf, isTransient, msgKey,
+  anchorsHash, anchorsOf, classifyAnchors, endsWithBridgeNotice, bridgeNoticeText, classifyHistory, firstUserText, hashText, historyOf, isTransient, knownExtent, msgKey,
   pickCheckpoint, prefixHash, sharedExtent, stripInjected, systemText, verifiedCheckpoint, type Checkpoint,
 } from "./history.js";
 import { lastAssistantUuid, transcriptPath, userAfter } from "./transcript.js";
@@ -177,11 +177,22 @@ interface TurnState {
   systemKey: string;
   /** Hash of creation params that force a fresh session if changed (thinking/systemPromptMode). */
   cfgKey: string;
+  /** `_meta` the agent session was opened with (options, system prompt). A fork for a side call is
+   *  opened with the same one, so it reads the same prompt cache. */
+  meta?: any;
+  /** Answers one side call and is closed then, however it ended (see `startSide`). The registry
+   *  entry, the model and the compaction of the conversation are none of its business. */
+  oneShot?: boolean;
+  /** The agent process still runs the model and effort of `meta`: nothing changed them since. */
+  asOpened: boolean;
   /** Runtime config already applied via setSessionMode/setSessionConfigOption (no reset needed). */
   appliedMode?: string;
   appliedEffort?: string;
+  /** `appliedModel` when `appliedEffort` was applied: another model may have dropped it. */
+  effortModel?: string;
   /** The session's own effort before any variant changed it (`configOptions.effort`):
-   *  restored when the user goes back to the model without a variant. */
+   *  restored when the user goes back to the model without a variant. Unknown for a session
+   *  opened with a variant. */
   defaultEffort?: string;
   /** Model last applied with session/set_model: switching opus ↔ sonnet keeps the
    *  session (and its transcript) instead of spawning another agent. */
@@ -322,6 +333,47 @@ interface TurnState {
    *  asked while OpenCode runs the previous step): emitted with the next continuation. */
   queuedItems: StepItem[];
   lastActive: number;
+}
+
+/** State of a session nothing has been sent to yet. */
+function newState(
+  init: Pick<TurnState, "key" | "host" | "idPrefix" | "sessionId" | "cwd" | "convKey" | "toolsKey" | "controller" | "ownPrefixes"> & Partial<TurnState>,
+): TurnState {
+  return {
+    systemKey: "",
+    cfgKey: "",
+    asOpened: true,
+    sentKeys: [],
+    sentAnchors: [],
+    sentTransient: new Set(),
+    pending: [],
+    pendingTools: new Set(),
+    pendingPermissions: new Map(),
+    textId: null,
+    reasoningId: null,
+    ownTexts: new Set(),
+    textAcc: new Map(),
+    stepText: "",
+    gen: 0,
+    inflight: null,
+    doneResp: null,
+    doneErr: null,
+    resync: false,
+    genEvents: 0,
+    reopen: null,
+    aborted: false,
+    stepItems: [],
+    stepTimer: null,
+    queuedItems: [],
+    nativeCalls: new Map(),
+    checkpoints: [],
+    compacting: null,
+    hidden: false,
+    adoptCheckpoint: false,
+    afterTurn: null,
+    lastActive: Date.now(),
+    ...init,
+  };
 }
 
 /** One tool-call (or bridged permission question) of the step sent to OpenCode. */
@@ -613,6 +665,24 @@ export function isInterruptedCycle(err: unknown): boolean {
   return /\[ede_diagnostic\]/.test(raw) && /\bresult_type=user\b/.test(raw) && /\blast_content_type=n\/a\b/.test(raw);
 }
 
+/** An error that ends the turn at once, with its text. OpenCode >= 2.1 retries any error it cannot
+ *  classify (about 10 attempts over ~84 s) but not an HTTP one with `x-should-retry: false`, and since
+ *  2.6 it shows what the response body says, not the error's own message ("Provider request failed
+ *  with HTTP 402"). (APICallError.isInstance matches by a global symbol, so the host's AI SDK copy
+ *  accepts it.) */
+function finalError(statusCode: number, message: string, cause?: unknown): APICallError {
+  return new APICallError({
+    message,
+    url: "acp://claude-code",
+    requestBodyValues: {},
+    statusCode,
+    responseHeaders: { "x-should-retry": "false" },
+    responseBody: JSON.stringify({ error: { message } }),
+    isRetryable: false,
+    cause,
+  });
+}
+
 /** Claude's usage/rate limit, rewritten so the user knows to switch models — and in
  *  words OpenCode's retry classifier doesn't match ("try again", "overloaded"…), so it
  *  isn't retried in a loop against an exhausted subscription. */
@@ -623,36 +693,17 @@ export function limitError(err: unknown): APICallError | undefined {
   // reached · /compact") nor a stray 429 in some output.
   if (!/usage limit|hit your (?:\w+ )?limit|rate[ _-]?limit|billing_error|out of (?:extra )?usage|quota exceeded/i.test(raw)) return undefined;
   const epoch = raw.match(/\|(\d{10})\b/)?.[1];
-  const resets = raw.match(/resets? (?:at )?([^.,;\n"]+)/i)?.[1]?.trim();
+  const resets = raw.match(/resets? (?:at )?([^.,;\n"{]+)/i)?.[1]?.trim();
   const when = epoch ? new Date(Number(epoch) * 1000).toLocaleString() : resets;
-  // An APICallError with HTTP 402 and `x-should-retry: false`: OpenCode >= 2.1 retries any
-  // error it cannot classify (about 10 attempts over ~84 s); this one it classifies as
-  // QuotaExceeded and fails at once, so the user can switch models right away.
-  // (APICallError.isInstance matches by a global symbol, so the host's AI SDK copy accepts it.)
-  return new APICallError({
-    message: `Claude Code: usage limit reached${when ? ` (resets: ${when})` : ""}. Switch to another model in OpenCode to continue; the Claude Code session is kept for when you come back.`,
-    url: "acp://claude-code",
-    requestBodyValues: {},
-    statusCode: 402,
-    responseHeaders: { "x-should-retry": "false" },
-    isRetryable: false,
-    cause: err,
-  });
+  // 402: OpenCode classifies it as QuotaExceeded.
+  return finalError(402, `Claude Code: usage limit reached${when ? ` (resets: ${when})` : ""}. Switch to another model in OpenCode to continue; the Claude Code session is kept for when you come back.`, err);
 }
 
 /** A request from an agent other than the Claude Code ones: the plugin pairs this
  *  provider's models with its Claude Code agents (see plugin/pairing.ts) and flags the
- *  call with `pairedAgent: false`. A 400 with `x-should-retry: false`, so OpenCode
- *  fails the turn at once with the message instead of retrying it. */
+ *  call with `pairedAgent: false`. */
 export function pairingError(agent: unknown, modelId: string): APICallError {
-  return new APICallError({
-    message: `Claude Code: the model ${modelId} is reserved for the Claude Code agents (claude, claude-plan), and agent "${String(agent ?? "?")}" cannot use it. Switch to a Claude Code agent, or pick another model for this agent.`,
-    url: "acp://claude-code",
-    requestBodyValues: {},
-    statusCode: 400,
-    responseHeaders: { "x-should-retry": "false" },
-    isRetryable: false,
-  });
+  return finalError(400, `Claude Code: the model ${modelId} is reserved for the Claude Code agents (claude, claude-plan), and agent "${String(agent ?? "?")}" cannot use it. Switch to a Claude Code agent, or pick another model for this agent.`);
 }
 
 /** Current value of a session config option (`effort`, `model`), as new/resume and updates report it. */
@@ -661,7 +712,10 @@ function configOption(res: any, id: string): string | undefined {
   const opt = Array.isArray(options) ? options.find((o: any) => o?.id === id) : undefined;
   return typeof opt?.currentValue === "string" ? opt.currentValue : undefined;
 }
-const effortOption = (res: any) => configOption(res, "effort");
+/** The session's own effort as the agent answers it on opening. Opened with one, it shows that. */
+const ownEffort = (res: any, meta: any) => meta?.claudeCode?.options?.effort === undefined ? configOption(res, "effort") : undefined;
+/** Value of the `effort` option that leaves it to Claude Code. */
+const OWN_EFFORT = "default";
 
 /** What `restart()` stopped. */
 export interface RestartReport {
@@ -718,25 +772,25 @@ async function reportModelSwitch(change: ModelSwitch): Promise<boolean> {
   return false;
 }
 
-/** A turn failed by `/restart-acp`: non-retryable (OpenCode >= 2.1 retries anything it can't
- *  classify), so the user decides when to send it again. */
+/** A turn failed by `/restart-acp`: the user decides when to send it again. */
 export function restartError(): APICallError {
-  return new APICallError({
-    message: "Claude Code: the agent was restarted (/restart-acp) while this turn ran. Send your message again to continue; the Claude Code session is resumed.",
-    url: "acp://claude-code",
-    requestBodyValues: {},
-    statusCode: 409,
-    responseHeaders: { "x-should-retry": "false" },
-    isRetryable: false,
-  });
+  return finalError(409, "Claude Code: the agent was restarted (/restart-acp) while this turn ran. Send your message again to continue; the Claude Code session is resumed.");
+}
+
+/** The agent refused to open the session in its folder: it was deleted (a removed worktree) while
+ *  OpenCode had it open, and trying again doesn't bring it back. */
+function folderError(err: unknown): APICallError | undefined {
+  const folder = errorText(err).match(/`cwd` (?:does not exist|is not a directory)[^:]*: (.+?)(?: \{"cwd":.*)?$/)?.[1];
+  if (!folder) return undefined;
+  return finalError(400, `Claude Code: this session's folder is not there any more (${folder}). Create it again or move the session to another folder, then send your message again.`, err);
 }
 
 /** What a failed stream hands OpenCode: the bridge's classified errors as they are (usage limit,
- *  pairing, restart), anything else as an Error with a readable message. A plain JSON-RPC object
- *  showed — and was logged — as "[object Object]". */
+ *  pairing, restart, folder gone), anything else as an Error with a readable message. A plain
+ *  JSON-RPC object showed — and was logged — as "[object Object]". */
 export function streamError(err: unknown): unknown {
   if (APICallError.isInstance(err)) return err;
-  return limitError(err) ?? (err instanceof Error ? err : new Error(errorText(err) || "Claude Code agent error"));
+  return limitError(err) ?? folderError(err) ?? (err instanceof Error ? err : new Error(errorText(err) || "Claude Code agent error"));
 }
 
 /** SIGTERM, then SIGKILL if the process is still there after `graceMs`. */
@@ -789,6 +843,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  copies the transcript with FRESH uuids, so `resumeSessionAt` of the source no longer
    *  exists in it) or by `resumeSessionAt` in the creation options (older agents). */
   private forkByCursor = false;
+  /** The agent can delete a session with its transcript (`session/delete`). */
+  private sessionDelete = false;
   /** The agent has no session/set_model: models go through the `model` config option. */
   private modelByConfig = false;
   /** Bumped on every connection, restart and agent loss: callbacks and setups of an older
@@ -851,11 +907,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       });
     }
     const ocSession = typeof po.ocSession === "string" ? po.ocSession : undefined;
-    if (ocSession && this.restartedSessions.delete(ocSession) && endsWithToolResult(options.prompt)) {
+    const step = po.requestKind !== "generate" && po.requestKind !== "compaction"; // of the conversation, not next to it
+    if (step && ocSession && this.restartedSessions.delete(ocSession) && endsWithToolResult(options.prompt)) {
       dbg(`${ocSession}: tool results for a turn stopped by /restart-acp — failing the continuation`);
       throw restartError();
     }
-    const continuation = this.detectContinuation(options.prompt, options);
+    // A side question may hold results the running turn waits for: they are not its to deliver.
+    const continuation = po.requestKind === "generate" ? null : this.detectContinuation(options.prompt, options);
     const ref: TurnRef = { t: continuation?.t ?? null };
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => void this.onStart(controller, options, continuation, ref),
@@ -965,8 +1023,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
 
       // Serialized per conversation: two calls racing for the same key (title + first
       // turn in programmatic use, a retry) must not both create a session — the loser
-      // would be orphaned with its Claude Code process.
-      await this.withLock(this.convId(options), () => this.startFresh(controller, options, ref));
+      // would be orphaned with its Claude Code process. A side question neither waits for the
+      // conversation nor makes it wait.
+      const side = this.providerOptions(options).requestKind === "generate"
+        || (await this.withLock(this.convId(options), () => this.startFresh(controller, options, ref)));
+      if (side) await this.startSide(controller, options, ref);
     } catch (err) {
       dbg(`onStart error: ${errorText(err)}`);
       try { controller.enqueue({ type: "error", error: streamError(err) }); } catch { /* ignore */ }
@@ -994,8 +1055,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** A turn that is not a continuation: reuse the live session (append), or create /
-   *  resume one. Runs under the conversation lock. */
-  private async startFresh(controller: StreamController, options: LanguageModelV3CallOptions, ref: TurnRef) {
+   *  resume one. Runs under the conversation lock. True when the call is no step of the
+   *  conversation after all: `startSide` answers it, out of the lock. */
+  private async startFresh(controller: StreamController, options: LanguageModelV3CallOptions, ref: TurnRef): Promise<true | void> {
     await this.ensureConnected();
     const tools = this.convertTools(options.tools);
     const ctrl = this.effectiveCtrl(options);
@@ -1022,14 +1084,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const hist = historyOf(options.prompt);
     const keys = hist.map((m) => msgKey(m));
 
-    // OpenCode's title/summary call arrives on the same model and session but with
-    // NO tools. Give it a throwaway session instead of letting it evict the real
-    // conversation. Only when the live conversation DOES have tools — a genuinely
-    // tool-less conversation (programmatic use) must keep reusing its own session.
-    const baseKey = ocSession ?? convKey;
-    const live = this.sessions.get(baseKey);
-    const key = tools.length === 0 && live && live.toolsKey !== "" ? `${baseKey}:notools` : baseKey;
-
+    const key = ocSession ?? convKey;
+    const live = this.sessions.get(key);
     const mode = this.historyMode(ctrl);
     // OpenCode compacted (this session, or another model before switching back): the
     // history now starts at its `<conversation-checkpoint>`.
@@ -1037,10 +1093,23 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
 
     // An OpenCode compaction request: the live session holds the whole conversation
     // with a warm cache — summarizing there costs a normal turn, not a cold replay of
-    // everything into a throwaway session.
-    if (po.requestKind === "compaction" && live && (await this.serveCompaction(live, controller, options, ref, mode))) return;
+    // everything into a throwaway session. Busy (OpenCode also compacts in the background of a
+    // turn) or not live, it is answered on the side: the conversation's session is its turns'.
+    // So is the conversation reduced to one text, without its tools: OpenCode sends that when the
+    // history doesn't fit any more, which is what the live session holds.
+    if (po.requestKind === "compaction") {
+      const reduced = tools.length === 0 && live?.toolsKey !== "";
+      return live && !reduced && (await this.serveCompaction(live, controller, options, ref, mode)) ? undefined : true;
+    }
+    // A caller that doesn't say what the request is (programmatic use): one without tools, next to
+    // a live conversation that has them, is a title or a summary. A genuinely tool-less
+    // conversation keeps reusing its own session.
+    if (po.requestKind === undefined && tools.length === 0 && live && live.toolsKey !== "") return true;
 
     let t = this.sessions.get(key);
+    // Still answering a compaction: the turn takes the session over. That call ends with an error
+    // (OpenCode retries it, on the side then); left as it was, its stream never ended.
+    if (t?.controller) this.supersede(t);
     // A live session dropped below is closed asynchronously; resuming the same Claude Code
     // session waits for that close (else the late close could hit the resumed one).
     let droppedId: string | undefined;
@@ -1216,6 +1285,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let replayFull = true;
     let defaultEffort: string | undefined;
     let agentModel: string | undefined;
+    let meta: any;
     let carriedCps: Checkpoint[] = [];
     // The registry's `sysHash` of a plain resume (not a fork: a fork is cut at a checkpoint, and
     // the stored hash describes the latest state): the operator's instructions it holds.
@@ -1239,22 +1309,20 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           // options the agent falls back to its defaults (--tools default, --setting-sources=user,
           // project,local, no --strict-mcp-config) and the resumed session regains native tools +
           // the claude.ai connectors; without the prompt it loses the session's system prompt.
-          const resumeMeta: any = { claudeCode: { options: sessionOptions(ctrl, resumeCwd) } };
-          const resumeSys = this.buildSystemPromptMeta(options.prompt, ctrl, tools);
-          if (resumeSys !== undefined) resumeMeta.systemPrompt = resumeSys;
+          meta = this.sessionMeta(options.prompt, ctrl, tools, resumeCwd);
           if (droppedClose && resumeId === droppedId) await settleWithin(droppedClose, CLOSE_WAIT_MS);
           const resumed = await this.conn.unstable_resumeSession({
             sessionId: resumeId,
             cwd: resumeCwd,
             mcpServers: [serverConfig],
-            _meta: resumeMeta,
+            _meta: meta,
           } as any);
           sessionId = resumeId;
           replayFull = false;
           cwd = resumeCwd;
           carriedCps = resumeCps;
           seedSysHash = typeof po.resumeSysHash === "string" ? po.resumeSysHash : undefined;
-          defaultEffort = effortOption(resumed);
+          defaultEffort = ownEffort(resumed, meta);
           agentModel = configOption(resumed, "model");
           dbg(`resume ${resumeId} (oc=${ocSession ?? "?"}) — no history replay`);
         } catch (e) {
@@ -1274,9 +1342,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           dbg(`smartRevert: no registry checkpoint matches (hist ${hist.length}, sent ${resumeLen}, ${po.resumeSentHash}→${prefixHash(hist, resumeLen)}; checkpoints ${seen.join(" ") || "none"})`);
         }
         if (cp) {
-          const meta: any = { claudeCode: { options: sessionOptions(ctrl, resumeCwd) } };
-          const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl, tools);
-          if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
+          meta = this.sessionMeta(options.prompt, ctrl, tools, resumeCwd);
           try {
             const forked = await this.forkSessionAt(resumeId, resumeCwd, [serverConfig], meta, cp);
             if (!forked?.sessionId) throw new Error("fork returned no sessionId");
@@ -1285,7 +1351,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
             cwd = resumeCwd;
             resumeLen = cp.at;
             carriedCps = resumeCps.filter((c) => c.at < cp.at);
-            defaultEffort = effortOption(forked);
+            defaultEffort = ownEffort(forked, meta);
             agentModel = configOption(forked, "model");
             this.decide(options, { decision: "smart-revert", session: sessionId, at: cp.at, uuid: cp.uuid, from: cp.sid, source: "registry" });
             note(`session ${cp.sid} → fork ${sessionId} (revert after a restart, context kept) — resumable with: claude --resume ${sessionId}`);
@@ -1296,10 +1362,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       }
     }
     if (!sessionId) {
-      // OpenCode's system prompt → _meta.systemPrompt (preset/append/replace).
-      const meta: any = { claudeCode: { options: sessionOptions(ctrl, cwd) } };
-      const sysMeta = this.buildSystemPromptMeta(options.prompt, ctrl, tools);
-      if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
+      meta = this.sessionMeta(options.prompt, ctrl, tools, cwd);
       let session: any;
       try {
         session = await this.conn.newSession({
@@ -1312,7 +1375,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         throw e;
       }
       sessionId = session.sessionId;
-      defaultEffort = effortOption(session);
+      defaultEffort = ownEffort(session, meta);
       agentModel = configOption(session, "model");
       dbg(`model=${session.models?.currentModelId ?? "?"} (requested: ${ctrl.model ?? "default"}, mode: ${ctrl.mode ?? "default"}, effort: ${ctrl.effort ?? "default"}) — tools(${tools.length})`);
     }
@@ -1328,7 +1391,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // pick the conversation back up natively.
     note(`session ${sessionId}${replayFull ? "" : " (resumed)"} — resumable with: claude --resume ${sessionId}`);
 
-    t = {
+    t = newState({
       key,
       host,
       idPrefix,
@@ -1338,6 +1401,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       toolsKey,
       systemKey,
       cfgKey,
+      meta,
       ocSession,
       ocAgent: po.ocAgent ? String(po.ocAgent) : undefined,
       hasQuestion: typeof po.hasQuestion === "boolean" ? po.hasQuestion : undefined,
@@ -1354,36 +1418,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       // the registry last recorded — the rest still needs sending below.
       sentKeys: replayFull ? [] : keys.slice(0, resumeLen),
       sentAnchors: replayFull ? [] : anchorsOf(hist.slice(0, resumeLen)).map((a) => a.key),
-      sentTransient: new Set(),
       controller,
-      pending: [],
-      pendingTools: new Set(),
-      pendingPermissions: new Map(),
-      textId: null,
-      reasoningId: null,
       ownPrefixes: [idPrefix, ...(replayFull ? [] : resumePrefixes)],
-      ownTexts: new Set(),
-      textAcc: new Map(),
-      stepText: "",
-      gen: 0,
-      inflight: null,
-      doneResp: null,
-      doneErr: null,
-      resync: false,
-      genEvents: 0,
-      reopen: null,
-      aborted: false,
-      stepItems: [],
-      stepTimer: null,
-      queuedItems: [],
-      nativeCalls: new Map(),
       checkpoints: carriedCps,
-      compacting: null,
-      hidden: false,
-      adoptCheckpoint: false,
-      afterTurn: null,
-      lastActive: Date.now(),
-    };
+    });
     ref.t = t;
     t.reopen = this.reopener(t, ctrl, tools, options.prompt, cfgKey);
     host.onToolCall((c) => this.onToolCall(t!, c));
@@ -1393,7 +1431,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.evictIdleSessions();
     this.startSweeper();
     t.ocModel = this.callModel.get(options) ?? this.modelId;
-    await this.applySessionConfig(t, ctrl);
+    await this.applySessionConfig(t, ctrl, { justOpened: true });
     // The state of the agent before the tail goes out: where a later revert can rewind to.
     if (!replayFull && ctrl.smartRevert !== false) this.recordCheckpoint(t, hist, resumeLen);
     // Resume: the registry may lag behind (process died mid-turn), and the agent's own
@@ -1442,6 +1480,126 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.sendPrompt(t, promptBlocks);
   }
 
+  /** A request that carries the conversation's id but is no step of it: a side question (`/btw`, any
+   *  `session.generate`), a compaction its live session can't take, a title. It is answered in a
+   *  session of its own, closed as soon as it has answered: a fork of the conversation's (whole
+   *  context, warm cache, whatever the original is doing) that gets only what the agent hasn't seen,
+   *  or, with nothing to fork, a new one that gets the request's history. The conversation — its
+   *  session, its running turn, its registry entry — is only read, so this needs no lock. */
+  private async startSide(controller: StreamController, options: LanguageModelV3CallOptions, ref: TurnRef) {
+    await this.ensureConnected();
+    const epoch = this.epoch;
+    const po = this.providerOptions(options);
+    const ctrl = this.effectiveCtrl(options);
+    const tools = this.convertTools(options.tools);
+    const hist = historyOf(options.prompt);
+    const convKey = hashText(firstUserText(options.prompt));
+    const conv: string = po.ocSession ?? convKey;
+    const live = this.sessions.get(conv);
+    // Without the conversation's tools a request is complete in itself: a title, or a compaction
+    // OpenCode already reduced to text.
+    const source = po.requestKind === "generate" || tools.length ? this.sideSource(live, po, hist, convKey) : undefined;
+    const idPrefix = `acp_${randomBytes(5).toString("hex")}_`;
+    const host = new McpHost("host", idPrefix);
+    let session: any;
+    let meta: any;
+    let cwd = source?.cwd ?? this.sessionCwd(po);
+    let forked = false;
+    try {
+      await host.start();
+      if (source) {
+        // The live session's own tools and prompt, not this request's: they open the cached prefix.
+        host.setTools(live ? [...live.host.toolList] : tools);
+        meta = this.sessionMeta(options.prompt, ctrl, tools, cwd);
+        if (live?.meta) {
+          const { model, effort } = meta.claudeCode.options;
+          meta = { ...live.meta, claudeCode: { ...live.meta.claudeCode, options: { ...live.meta.claudeCode.options, model, effort } } };
+        }
+        try {
+          session = await this.forkSessionAt(source.id, cwd, [host.getServerConfig()], meta);
+          forked = !!session?.sessionId;
+        } catch (e) {
+          dbg(`fork of ${source.id} for a side call failed (${errorText(e)}) — new session`);
+        }
+      }
+      if (!forked) {
+        cwd = this.sessionCwd(po);
+        host.setTools(tools);
+        meta = this.sessionMeta(options.prompt, ctrl, tools, cwd);
+        session = await this.conn.newSession({ cwd, mcpServers: [host.getServerConfig()], _meta: meta });
+      }
+      if (!session?.sessionId) throw new Error("failed to create an ACP session");
+      if (epoch !== this.epoch) throw this.connectionEnd ?? agentGoneError("connection replaced");
+    } catch (e) {
+      host.stop();
+      throw e;
+    }
+    const t = newState({
+      key: `${conv}:side:${idPrefix}`,
+      host,
+      idPrefix,
+      sessionId: session.sessionId,
+      cwd,
+      convKey,
+      toolsKey: host.toolList.map((x) => x.name).sort().join(","),
+      oneShot: true,
+      ocModel: this.callModel.get(options) ?? this.modelId,
+      meta,
+      agentModel: configOption(session, "model"),
+      controller,
+      ownPrefixes: [idPrefix, ...(forked ? source!.prefixes : [])],
+      ownTexts: new Set(forked ? live?.ownTexts : []),
+      sentTransient: new Set(forked ? live?.sentTransient : []),
+    });
+    ref.t = t;
+    host.onToolCall((c) => this.onToolCall(t, c));
+    this.sessions.set(t.key, t);
+    this.byAcpSession.set(t.sessionId, t);
+    try {
+      if (this.cancelledBeforePrompt(ref, t)) return;
+      // In `default` mode whatever would change something asks first, and is refused.
+      await this.applySessionConfig(t, { ...ctrl, mode: "default" });
+      const blocks = forked
+        ? this.unseenBlocks(t, hist, source!.from)
+        : [...this.contextBlocks(t, options.prompt, ctrl), ...this.blocksFor(hist, t, "replay")];
+      this.decide(options, {
+        decision: "side", request: po.requestKind ?? "no tools", session: t.sessionId,
+        ...(forked ? { fork: source!.id, from: source!.from } : {}), keys: hist.length, chars: blocksChars(blocks),
+      });
+      if (this.cancelledBeforePrompt(ref, t)) return;
+      this.sendPrompt(t, blocks);
+    } catch (e) {
+      this.endTurn(t);
+      throw e;
+    }
+  }
+
+  /** What a side call can fork: the live session, else the registered one. `from`: where what it
+   *  hasn't seen starts in `hist`. Undefined when neither holds this conversation. */
+  private sideSource(
+    live: TurnState | undefined, po: Record<string, any>, hist: any[], convKey: string,
+  ): { id: string; cwd: string; from: number; prefixes: string[] } | undefined {
+    if (live) {
+      let from = knownExtent(live.sentAnchors, hist);
+      if (live.inflight && live.genEvents === 0) {
+        // Nothing has come back for its prompt yet, which may not be in the transcript the fork
+        // copies: those messages go along. If it is its first one, there is nothing to copy.
+        if (live.gen <= 1 && !live.resumed) return undefined;
+        let sent = hist.length;
+        while (sent > 0 && hist[sent - 1].role === "user") sent--;
+        from = Math.min(from, sent);
+      }
+      return from > 0 ? { id: live.sessionId, cwd: live.cwd, from, prefixes: live.ownPrefixes } : undefined;
+    }
+    if (!po.resumeId || (po.resumeConvKey && po.resumeConvKey !== convKey)) return undefined;
+    return {
+      id: String(po.resumeId),
+      cwd: typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd(),
+      from: typeof po.resumeLen === "number" ? po.resumeLen : 0,
+      prefixes: Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [],
+    };
+  }
+
   /** OpenCode cancelled the stream while the turn was being set up (session opening, priming):
    *  the prompt must not go out, or the agent runs a turn nobody reads. */
   private cancelledBeforePrompt(ref: TurnRef, t: TurnState): boolean {
@@ -1449,6 +1607,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     dbg(`stream cancelled before the prompt of ${t.sessionId} went out`);
     // Nothing of this turn reached the agent: a native /compact it may be running goes on.
     this.abortTurn(t, "stream cancelled before the prompt", { agent: !t.compacting });
+    if (t.oneShot) this.endTurn(t);
     return true;
   }
 
@@ -1510,7 +1669,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         if (!user) throw new Error(`no prompt after transcript entry ${at.uuid} of ${at.sid}`);
         params.cursorId = `before:${user}`;
       } else {
-        meta.claudeCode = { ...meta.claudeCode, options: { ...meta.claudeCode?.options, resumeSessionAt: at.uuid } };
+        // On a copy: the session keeps `meta` for later forks, which are not cut here.
+        params._meta = { ...meta, claudeCode: { ...meta.claudeCode, options: { ...meta.claudeCode?.options, resumeSessionAt: at.uuid } } };
       }
     }
     return this.conn.unstable_forkSession(params);
@@ -1533,9 +1693,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     try {
       await host.start();
       host.setTools(tools);
-      const meta: any = { claudeCode: { options: sessionOptions(ctrl, t.cwd, extra) } };
-      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl, tools);
-      if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
+      const meta = this.sessionMeta(prompt, ctrl, tools, t.cwd, extra);
       const res = await this.forkSessionAt(t.sessionId, t.cwd, [host.getServerConfig()], meta, at);
       if (!res?.sessionId) throw new Error("fork returned no sessionId");
       const old = { id: t.sessionId, host: t.host };
@@ -1545,6 +1703,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       t.idPrefix = idPrefix;
       t.ownPrefixes = [idPrefix, ...t.ownPrefixes].slice(0, 8);
       t.cfgKey = cfgKey;
+      t.meta = meta;
+      t.asOpened = true;
       t.appliedMode = undefined; // re-applied on the fork by applySessionConfig
       t.appliedEffort = undefined;
       t.appliedModel = undefined;
@@ -1571,9 +1731,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     prompt: LanguageModelV3CallOptions["prompt"], cfgKey: string,
   ): (why: string) => Promise<boolean> {
     return async (why) => {
-      if (!(await this.reopenInPlace(t, ctrl, tools, prompt, cfgKey, why))) return false;
       // `ctrl` is the turn's request, made before Claude Code may have switched models in it.
-      await this.applySessionConfig(t, ctrl, t.modelSwitch?.to);
+      const running = t.modelSwitch?.to;
+      const now = running ? { ...ctrl, model: running } : ctrl;
+      if (!(await this.reopenInPlace(t, now, tools, prompt, cfgKey, why))) return false;
+      await this.applySessionConfig(t, now, { running, justOpened: true });
       return true;
     };
   }
@@ -1602,9 +1764,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         new Promise<void>((r) => { timer = setTimeout(r, SETTLE_MS); }),
       ]);
       clearTimeout(timer);
-      const meta: any = { claudeCode: { options: sessionOptions(ctrl, t.cwd) } };
-      const sysMeta = this.buildSystemPromptMeta(prompt, ctrl, tools);
-      if (sysMeta !== undefined) meta.systemPrompt = sysMeta;
+      const meta = this.sessionMeta(prompt, ctrl, tools, t.cwd);
       const res = await this.conn.unstable_resumeSession({
         sessionId: t.sessionId,
         cwd: t.cwd,
@@ -1616,11 +1776,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       t.idPrefix = idPrefix;
       t.ownPrefixes = [idPrefix, ...t.ownPrefixes].slice(0, 8);
       t.cfgKey = cfgKey;
+      t.meta = meta;
+      t.asOpened = true;
       t.appliedMode = undefined; // re-applied on the new process by applySessionConfig
       t.appliedEffort = undefined;
       t.appliedModel = undefined;
       t.agentModel = configOption(res, "model");
-      t.defaultEffort = effortOption(res) ?? t.defaultEffort;
+      t.defaultEffort = ownEffort(res, meta) ?? t.defaultEffort;
       t.resync = false;
       host.onToolCall((c) => this.onToolCall(t, c));
       host.onToolCancelled((id) => this.onToolCancelled(t, id));
@@ -1647,9 +1809,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   /** Keep the registry in step: where the agent session is up to (length + proof) and its
    *  rewind points, so a new process can resume it — or fork it at a revert. */
   private persistLink(t: TurnState, len: number, anchorKeys: readonly string[]) {
-    // A tool-less side call (title, summary) runs in a throwaway session: linking it would
-    // replace the conversation's own link, checkpoints and all.
-    if (!t.ocSession || t.key.endsWith(":notools")) return;
+    // Linking a side call's session would replace the conversation's own link, checkpoints and all.
+    if (!t.ocSession || t.oneShot) return;
     setLink(t.ocSession, t.sessionId, len, t.convKey, t.ownPrefixes, t.cwd, {
       sentHash: anchorsHash(anchorKeys),
       checkpoints: t.checkpoints.slice(-48),
@@ -1658,17 +1819,21 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** Free the agent-side session (its Claude Code process and MCP servers). The client
-   *  SDK has no method for it; the agent implements `session/close`. */
-  private closeAcpSession(sessionId: string): Promise<void> {
+   *  SDK has no method for it; the agent implements `session/close`. `forGood`: with its
+   *  transcript, for a session nobody will resume — a fork is a full copy of the conversation's,
+   *  and one per side call would fill the disk and `claude --resume`. */
+  private closeAcpSession(sessionId: string, forGood = false): Promise<void> {
+    const method = forGood && this.sessionDelete ? "session/delete" : "session/close";
     try {
-      return Promise.resolve(this.connection?.extMethod?.("session/close", { sessionId })).then(() => {}, () => { /* older agent */ });
+      return Promise.resolve(this.connection?.extMethod?.(method, { sessionId })).then(() => {}, () => { /* older agent */ });
     } catch {
       return Promise.resolve();
     }
   }
 
   /** Answer OpenCode's compaction request inside the live session (it already holds
-   *  the conversation and its cache): only the summary instruction is sent. In v2 the
+   *  the conversation and its cache): only the summary instruction is sent, after any turn
+   *  of another model the agent hasn't seen (the summary would lack it). In v2 the
    *  session then compacts itself natively, so the checkpoint can be adopted next turn.
    *  Returns false when the session is busy (V2 can compact mid tool loop). */
   private async serveCompaction(
@@ -1687,7 +1852,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.decide(options, { decision: "compaction-live", session: t.sessionId, mode });
     t.afterTurn = mode === "v2" ? () => this.nativeCompact(t) : null;
     if (this.cancelledBeforePrompt(ref, t)) return true;
-    this.sendPrompt(t, this.lastUserBlocks(options.prompt));
+    const hist = historyOf(options.prompt);
+    this.sendPrompt(t, this.unseenBlocks(t, hist, knownExtent(t.sentAnchors, hist)));
     return true;
   }
 
@@ -1887,9 +2053,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private async recoverStale(t: TurnState, blocks: any[]) {
     note(`session ${t.sessionId}: the agent ended a turn it never ran (leftover of an earlier turn) — re-opening the session`);
     // Stop the unread run (agent-side cancel, its calls released) but keep the stream.
-    const controller = t.controller;
+    const { controller, afterTurn } = t;
     this.abortTurn(t, "turn the agent never ran");
     t.aborted = false;
+    t.afterTurn = afterTurn;
     // reopenInPlace checks for a busy turn synchronously, before its first await: hide
     // this one from that check only. Kept in flight otherwise, so a user turn arriving
     // meanwhile waits for the recovery (and cancels it) instead of racing it.
@@ -1995,6 +2162,18 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.stepItems = [];
     t.queuedItems = [];
     t.nativeCalls.clear();
+    t.afterTurn = null; // it belonged to that turn (the native /compact after a compaction)
+  }
+
+  /** The user's turn takes over a session that is still answering another call, whose stream ends
+   *  here with an error OpenCode retries (a cut answer would pass for a whole one). */
+  private supersede(t: TurnState) {
+    const controller = t.controller;
+    this.abortTurn(t, "superseded by a new user turn");
+    try {
+      controller?.enqueue({ type: "error", error: new Error("Claude Code: the conversation's next turn arrived before this request was answered.") });
+      controller?.close();
+    } catch { /* already closed */ }
   }
 
   /** The prompt completed while no stream was attached: close the current one with it. */
@@ -2036,7 +2215,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const turn = resp?.usage; // sum over the turn's requests (see usageNow)
     if (turn) {
       t.lastUsage = turn;
-      if (t.ocSession && !t.key.endsWith(":notools")) updateUsage(t.ocSession, turn); // survive process restarts
+      if (t.ocSession && !t.oneShot) updateUsage(t.ocSession, turn); // survive process restarts
     }
     if (DEBUG && turn) dbg(`usage(turn): in=${turn.inputTokens} out=${turn.outputTokens} cacheR=${turn.cachedReadTokens} cacheW=${turn.cachedWriteTokens}`);
     const finish: LanguageModelV3StreamPart = {
@@ -2054,15 +2233,15 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const after = t.afterTurn;
     t.afterTurn = null;
     after?.();
-    if (!after) this.selfCompact(t);
-    // A tool-less side call (title/summary in programmatic use) never continues.
-    if (t.key.endsWith(":notools")) queueMicrotask(() => this.endTurn(t));
+    if (t.oneShot) queueMicrotask(() => this.endTurn(t));
+    else if (!after) this.selfCompact(t);
   }
 
   private onPromptError(t: TurnState, err: unknown) {
     // The agent dropped the session (its Claude Code process died): talking to it again
     // would fail every turn. Forget it here; the next turn resumes the transcript.
-    if (/process exited unexpectedly|session not found/i.test(errorText(err))) {
+    if (t.oneShot) queueMicrotask(() => this.endTurn(t));
+    else if (/process exited unexpectedly|session not found/i.test(errorText(err))) {
       note(`session ${t.sessionId} lost agent-side — the next turn resumes it`);
       queueMicrotask(() => this.endTurn(t));
     } else {
@@ -2100,6 +2279,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private onToolCall(t: TurnState, call: { toolCallId: string; name: string; args: Record<string, unknown> }) {
     if (t.aborted) { t.host.rejectToolCall(call.toolCallId, "Turn aborted"); return; }
     if (t.priming) { t.host.rejectToolCall(call.toolCallId, "Context-only turn: no tools now. Reply with exactly: OK"); return; }
+    // OpenCode runs no tool for a side call: it only reads the text.
+    if (t.oneShot) { t.host.rejectToolCall(call.toolCallId, "No tools can run for this request. Answer it in text, from what you already know."); return; }
     dbg(`agent → tool-call ${call.name} (${call.toolCallId}) → emit to OpenCode`);
     t.pendingTools.add(call.toolCallId);
     // `call.args` puede traer refs circulares/BigInt → JSON.stringify lanzaría y
@@ -2276,7 +2457,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const t = this.byAcpSession.get(String(params?.sessionId ?? ""));
     // Sin turno vivo (crash/reinicio, turno abortado) — denegar es más seguro que aprobar
     // a ciegas. Con el stream cerrado por un paso de tools, la pregunta se encola.
-    if (!t || t.aborted) return Promise.resolve(this.permOutcome(params, false));
+    // Una llamada lateral (`oneShot`) solo contesta: no actúa ni pregunta.
+    if (!t || t.aborted || t.oneShot) return Promise.resolve(this.permOutcome(params, false));
     const toolCall = params?.toolCall;
     const native = this.permToolName(toolCall, t);
     const target = this.bridgeTarget(toolCall);
@@ -2476,6 +2658,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // Until OpenCode follows it keeps asking for the model of its first request.
     const from = t.modelSwitch && !t.modelSwitch.followed ? t.modelSwitch.from : t.appliedModel;
     t.appliedModel = now;
+    t.asOpened = false;
     // The window reported so far was the previous model's.
     t.contextSize = undefined;
     t.sizeThisPrompt = false;
@@ -2483,9 +2666,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (now === from) { t.modelSwitch = undefined; return; }
     const change = { from, to: now, followed: false };
     t.modelSwitch = change;
-    // Not for a tool-less side call (title, summary): it shares the conversation's id but not its
-    // Claude Code session. Nor with `claudeCode.model`, which decides whatever OpenCode shows.
-    if (!t.ocSession || !t.ocModel || t.key.endsWith(":notools") || this.config.claudeCode?.model) return;
+    // Not for a side call: it shares the conversation's id but not its Claude Code session.
+    // Nor with `claudeCode.model`, which decides whatever OpenCode shows.
+    if (!t.ocSession || !t.ocModel || t.oneShot || this.config.claudeCode?.model) return;
     const sessionID = t.ocSession;
     // One at a time: a second fallback starts from where the first one left OpenCode.
     t.following = (t.following ?? Promise.resolve()).then(async () => {
@@ -2573,7 +2756,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (!this.connection || !t.sessionId) return undefined;
     try { this.connection.cancel?.({ sessionId: t.sessionId }); } catch { /* ignore */ }
     // Without this the agent keeps the session — and its `claude` process — forever.
-    return this.closeAcpSession(t.sessionId);
+    return this.closeAcpSession(t.sessionId, t.oneShot);
   }
 
   /** Keep at most MAX_LIVE_SESSIONS conversations alive; tear down the oldest idle ones
@@ -2684,14 +2867,19 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** Apply runtime config (model/mode/effort) to a live ACP session via set_mode/set_config_option.
-   *  `running`: the model the session is on, for a recovery inside a turn (not a new request). */
-  private async applySessionConfig(t: TurnState, ctrl: ClaudeCodeControl, running?: string): Promise<void> {
+   *  `running`: the model the session is on, for a recovery inside a turn (not a new request).
+   *  `justOpened`: its process was started with this very profile. */
+  private async applySessionConfig(
+    t: TurnState, ctrl: ClaudeCodeControl, { running, justOpened = false }: { running?: string; justOpened?: boolean } = {},
+  ): Promise<void> {
+    const start = t.meta?.claudeCode?.options ?? {};
     const model = running ?? this.requestedModel(t, ctrl);
     if (model && model !== t.appliedModel) {
       t.settingModel = true;
       try {
         t.agentModel = await this.setModel(t.sessionId, model) ?? model;
         t.appliedModel = model;
+        if (model !== start.model) t.asOpened = false;
         // The previous model's window must not be reported for this one (see reportContextWindow).
         t.contextSize = undefined;
         dbg(`model → ${model}`);
@@ -2723,18 +2911,28 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     }
     // Every effort variant shares this session, so the model WITHOUT a variant means the
     // session's own effort again, not whatever variant was picked last.
-    const effort = ctrl.effort ?? (t.appliedEffort !== undefined ? t.defaultEffort : undefined);
-    if (effort && effort !== t.appliedEffort) {
-      try {
-        await this.conn.setSessionConfigOption({ sessionId: t.sessionId, configId: "effort", value: effort });
-        t.appliedEffort = effort;
-        dbg(`effort → ${effort}`);
-      } catch (e) {
-        // Not a debug detail: a rejected effort means the user picked `:max` and is
-        // silently getting something else — including no visible reasoning.
-        note(`warning: could not apply effort=${effort} (${errorText(e)})`);
+    const effort = ctrl.effort ?? (t.appliedEffort !== undefined ? t.defaultEffort ?? OWN_EFFORT : undefined);
+    if (!effort || (effort === t.appliedEffort && t.effortModel === t.appliedModel)) return;
+    try {
+      await this.conn.setSessionConfigOption({ sessionId: t.sessionId, configId: "effort", value: effort });
+      t.asOpened = false;
+      dbg(`effort → ${effort}`);
+    } catch (e) {
+      // Not a debug detail: a rejected effort means the user picked `:max` and is
+      // silently getting something else — including no visible reasoning.
+      const warn = () => note(`warning: could not apply effort=${effort}${t.appliedModel ? ` on ${t.appliedModel}` : ""} (${errorText(e)})`);
+      if (!/unknown config option/i.test(errorText(e))) return warn();
+      // The agent offers the option only for the models in Claude Code's own list. One that isn't
+      // there (newer than the installed version) drops the effort the session had and takes no
+      // other, but it does run at the one its process was started with: that is this one already,
+      // or it takes a new process. A model without effort levels ends up here too, once.
+      if (!t.asOpened || start.model !== t.appliedModel || (start.effort ?? OWN_EFFORT) !== effort) {
+        if (!justOpened && (await t.reopen?.(`effort ${effort} on ${t.appliedModel}`))) return;
+        warn();
       }
     }
+    t.appliedEffort = effort;
+    t.effortModel = t.appliedModel;
   }
 
   // ---- connection -----------------------------------------------------------
@@ -2827,6 +3025,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     });
     this.promptCaps = (initResult?.agentCapabilities?.promptCapabilities ?? {}) as Record<string, boolean>;
     this.promptQueueing = !!initResult?.agentCapabilities?._meta?.claudeCode?.promptQueueing;
+    this.sessionDelete = !!initResult?.agentCapabilities?.sessionCapabilities?.delete;
     this.forkByCursor = forkUsesCursor(this.config.claudeCode?.smartRevertFork, initResult?.agentInfo?.version);
     dbg(`connected to agent — promptCapabilities: ${JSON.stringify(this.promptCaps)}`);
   }
@@ -2875,6 +3074,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (!t) return;
     // Waiting for a native /compact (no prompt of this turn out yet): the compaction goes on.
     this.abortTurn(t, "stream cancelled", { agent: !t.compacting });
+    if (t.oneShot) this.endTurn(t);
   }
 
   private sweeper: ReturnType<typeof setInterval> | null = null;
@@ -3120,6 +3320,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return blocks;
   }
 
+  /** What `hist` holds from `from` on that is not the agent's own output — its last message (the
+   *  question, the instruction) in any case. */
+  private unseenBlocks(t: TurnState, hist: any[], from: number): any[] {
+    const blocks = this.blocksFor(this.dropOwnLead(t, hist.slice(Math.min(from, hist.length - 1))), t);
+    return blocks.length ? blocks : [{ type: "text", text: "" }];
+  }
+
   private replayBlocks(msgs: any[], t: TurnState | null, contextOnly = false): any[] {
     let cut = msgs.length;
     if (!contextOnly) while (cut > 0 && msgs[cut - 1].role === "user") cut--;
@@ -3229,6 +3436,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return mode === "replace" ? text : { append: text };
   }
 
+
+  /** `_meta` an agent session is opened with: Claude Code's options and the system prompt. */
+  private sessionMeta(
+    prompt: LanguageModelV3CallOptions["prompt"], ctrl: ClaudeCodeControl, tools: McpToolDef[], cwd: string, extra?: Record<string, unknown>,
+  ): any {
+    const systemPrompt = this.buildSystemPromptMeta(prompt, ctrl, tools);
+    return { claudeCode: { options: sessionOptions(ctrl, cwd, extra) }, ...(systemPrompt !== undefined ? { systemPrompt } : {}) };
+  }
 
   /** The FACTUAL part of OpenCode's system prompt: where we are, what the workspace is,
    *  what references exist. Under `preset` the system prompt itself never reaches the
@@ -3409,8 +3624,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let candidates: Array<TurnState | undefined>;
     if (options) {
       const po = this.providerOptions(options);
-      const baseKey = typeof po.ocSession === "string" ? po.ocSession : hashText(firstUserText(prompt));
-      candidates = [this.sessions.get(baseKey), this.sessions.get(`${baseKey}:notools`)];
+      candidates = [this.sessions.get(typeof po.ocSession === "string" ? po.ocSession : hashText(firstUserText(prompt)))];
     } else {
       candidates = [...this.sessions.values()];
     }

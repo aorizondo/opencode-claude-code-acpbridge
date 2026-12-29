@@ -220,6 +220,25 @@ export function sharedExtent(sent: readonly string[], hist: readonly any[]): num
   return i === incoming.length ? hist.length : incoming[i].at;
 }
 
+/** Index after the last message of `hist` the agent has seen, found by its anchors wherever they
+ *  are. For the requests that are no step of the conversation: OpenCode runs other hooks on them, so
+ *  a message a plugin hides from the turns is there, and comparing prefixes would take it for a
+ *  divergence and everything after it for new. The text of a user message is its whole anchor, so
+ *  each one the agent has seen counts once ("go on", said again to another model, is new), and the
+ *  last message never does: it is the request's own (the question, the instruction). */
+export function knownExtent(sent: readonly string[], hist: readonly any[]): number {
+  const seen = new Map<string, number>();
+  for (const key of sent) seen.set(key, (seen.get(key) ?? 0) + 1);
+  let extent = 0;
+  for (const { key, at } of anchorsOf(hist.slice(0, -1))) {
+    const left = seen.get(key) ?? 0;
+    if (!left) continue;
+    seen.set(key, left - 1);
+    extent = at + 1;
+  }
+  return extent;
+}
+
 /** A point of the agent's session the conversation can be rewound to. `at` is the index (in
  *  the non-system history) of the message that opened the turn that FOLLOWS the point, `uuid`
  *  the last transcript entry before that turn, `sid` the agent session whose transcript holds

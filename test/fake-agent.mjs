@@ -65,11 +65,16 @@ class McpClient {
 }
 
 /**
- * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean, newSessionDelayMs?: number, newSessionError?: string }} [opts]
+ * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean, newSessionDelayMs?: number, newSessionError?: string, forkDelayMs?: number, sessionDelete?: boolean, efforts?: string[] }} [opts]
  *  promptQueueing (default true) mirrors claude-agent-acp 0.31: a prompt sent while
  *  another is running resolves the running one with `end_turn` and takes over.
  *  lazyTools (default false): on `tools/list_changed` the agent does not re-fetch the list;
  *  the test calls `listTools(sid)` itself.
+ *  sessionDelete (default false): advertise `session/delete` (claude-agent-acp ≥ 0.99).
+ *  efforts: the models whose `effort` can be set, as claude-agent-acp 0.112–0.120 does it. The
+ *  option is there only while the session runs one of them (Claude Code's own list); a switch to
+ *  any other model drops the effort set so far. The model and effort a process is started with
+ *  (`_meta`) hold on every model. Each `prompt` event says what it ran on: `model`, `effort`.
  */
 const modelOptions = (currentValue) => [
   { id: "model", name: "Model", category: "model", type: "select", currentValue, options: [{ value: currentValue, name: currentValue }] },
@@ -85,8 +90,30 @@ export function createFakeAgent(opts = {}) {
 
   const emit = (ev) => { log.push(ev); events.push(ev); };
 
+  const OWN_EFFORT = "medium";
+  /** The session's config options (see `efforts`). */
+  const configOptions = (s) => [
+    ...modelOptions(s.model),
+    ...(opts.efforts.includes(s.model) ? [{
+      id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: s.effort,
+      options: ["default", "low", "medium", "high", "xhigh", "max"].map((value) => ({ value, name: value })),
+    }] : []),
+  ];
+  const runOn = (s, model) => {
+    s.model = model;
+    if (opts.efforts.includes(model) || !s.pinned) return;
+    s.effort = OWN_EFFORT;
+    s.pinned = false;
+  };
+
   async function openSession(sessionId, params, type) {
     const s = { id: sessionId, cwd: params.cwd, meta: params._meta, turn: null, prompts: [], mcp: null, calls: new Map() };
+    if (opts.efforts) {
+      const start = params._meta?.claudeCode?.options ?? {};
+      s.model = start.model ?? "default";
+      s.effort = start.effort ?? OWN_EFFORT;
+      s.pinned = start.effort !== undefined && opts.efforts.includes(s.model);
+    }
     sessions.set(sessionId, s);
     const server = (params.mcpServers ?? [])[0];
     if (server) {
@@ -108,6 +135,7 @@ export function createFakeAgent(opts = {}) {
         agentCapabilities: {
           loadSession: true,
           promptCapabilities: { image: true, embeddedContext: true },
+          ...(opts.sessionDelete ? { sessionCapabilities: { close: {}, delete: {}, fork: {} } } : {}),
           _meta: { claudeCode: { promptQueueing: queueing } },
         },
         ...(opts.agentInfo ? { agentInfo: opts.agentInfo } : {}),
@@ -124,26 +152,38 @@ export function createFakeAgent(opts = {}) {
         ...(opts.effort ? { configOptions: [{ id: "effort", type: "select", currentValue: opts.effort, options: [] }] } : {}),
         // modelOption: the model is a config option the agent answers with (claude-agent-acp ≥ 0.99).
         ...(opts.modelOption ? { configOptions: modelOptions("default") } : {}),
+        ...(opts.efforts ? { configOptions: configOptions(s) } : {}),
       };
     },
     async unstable_resumeSession(params) {
       if (opts.resumeFails) throw new Error("resume not possible");
-      await openSession(params.sessionId, params, "resumeSession");
-      return {};
+      const s = await openSession(params.sessionId, params, "resumeSession");
+      return opts.efforts ? { configOptions: configOptions(s) } : {};
     },
     async unstable_forkSession(params) {
+      if (opts.forkDelayMs) await new Promise((r) => setTimeout(r, opts.forkDelayMs));
       const s = await openSession(`s${++seq}`, params, "forkSession");
       emit({ type: "forked", from: params.sessionId, sessionId: s.id });
-      return { sessionId: s.id };
+      return { sessionId: s.id, ...(opts.efforts ? { configOptions: configOptions(s) } : {}) };
     },
     async setSessionMode(params) { emit({ type: "setMode", ...params }); return {}; },
     async setSessionConfigOption(params) {
       emit({ type: "setConfig", ...params });
+      if (opts.efforts) {
+        const s = sessions.get(params.sessionId);
+        if (params.configId === "model") runOn(s, params.value);
+        else {
+          if (!opts.efforts.includes(s.model)) throw RequestError.invalidParams(undefined, `Unknown config option: ${params.configId}`);
+          s.pinned = params.value !== "default";
+          s.effort = s.pinned ? params.value : OWN_EFFORT;
+        }
+        return { configOptions: configOptions(s) };
+      }
       return { configOptions: opts.modelOption && params.configId === "model" ? modelOptions(params.value) : [] };
     },
     async unstable_setSessionModel(params) {
       // noSetModel: claude-agent-acp ≥ 0.99, where the model is only a config option.
-      if (opts.noSetModel || opts.modelOption) throw RequestError.methodNotFound("session/set_model");
+      if (opts.noSetModel || opts.modelOption || opts.efforts) throw RequestError.methodNotFound("session/set_model");
       emit({ type: "setModel", ...params });
       return {};
     },
@@ -176,7 +216,7 @@ export function createFakeAgent(opts = {}) {
         }
         s.turn = turn;
         s.prompts.push(turn);
-        emit({ type: "prompt", sessionId: params.sessionId, blocks: params.prompt, text });
+        emit({ type: "prompt", sessionId: params.sessionId, blocks: params.prompt, text, ...(opts.efforts ? { model: s.model, effort: s.effort } : {}) });
       });
     },
     async cancel(params) {
@@ -192,7 +232,7 @@ export function createFakeAgent(opts = {}) {
     },
     async extMethod(method, params) {
       emit({ type: "ext", method, params });
-      if (method === "session/close") {
+      if (method === "session/close" || (method === "session/delete" && opts.sessionDelete)) {
         const s = sessions.get(params.sessionId);
         s?.mcp?.close();
         sessions.delete(params.sessionId);
@@ -239,7 +279,10 @@ export function createFakeAgent(opts = {}) {
     thought: (sid, text) => update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } }),
     modeUpdate: (sid, modeId) => update(sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }),
     /** Claude Code switched the session's model by itself (safeguards fallback, `/model` as a prompt). */
-    modelSwitch: (sid, model) => update(sid, { sessionUpdate: "config_option_update", configOptions: modelOptions(model) }),
+    modelSwitch: (sid, model) => {
+      if (opts.efforts) runOn(sessions.get(sid), model);
+      return update(sid, { sessionUpdate: "config_option_update", configOptions: opts.efforts ? configOptions(sessions.get(sid)) : modelOptions(model) });
+    },
     usage: (sid, used, size = 200000) => update(sid, { sessionUpdate: "usage_update", used, size }),
     toolUpdate: (sid, u) => update(sid, u),
     /** MCP tools/call through the provider's runtime → resolves with the CallToolResult. */

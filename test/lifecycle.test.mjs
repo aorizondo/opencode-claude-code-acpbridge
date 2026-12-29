@@ -81,6 +81,19 @@ test("a JSON-RPC error object from the agent reaches OpenCode as a readable Erro
   } finally { done(); }
 });
 
+test("a session whose folder is gone fails at once and says which folder (OpenCode retried it for 85 s)", async () => {
+  const { APICallError } = await import("@ai-sdk/provider");
+  const { model, done } = setup({ agent: { newSessionError: "Invalid params: `cwd` does not exist on the machine running the agent: /work/gone" } });
+  try {
+    const parts = await run(model, opts([user("hola")], { session: "ses_gone", extra: { ocDirectory: "/work/gone" } })).done;
+    const { error } = parts.find((p) => p.type === "error");
+    assert.ok(APICallError.isInstance(error), String(error));
+    assert.equal(error.isRetryable, false);
+    assert.equal(error.responseHeaders["x-should-retry"], "false");
+    assert.match(error.message, /folder.*\/work\/gone/);
+  } finally { done(); }
+});
+
 test("a stream cancelled while its session is still opening sends no prompt", async () => {
   const { agent, model, done } = setup({ agent: { newSessionDelayMs: 200 } });
   try {
@@ -170,6 +183,29 @@ test("/restart-acp while OpenCode runs a tool: the continuation with its result 
     assert.equal(rep.interrupted, 1);
     const cont = [...hist, asst(call(tc.toolCallId, "read", { path: "x" })), result(tc.toolCallId, "read", "contenido")];
     await assert.rejects(run(model, opts(cont, { session: "ses_lc7" })).done, /restarted/);
+  } finally { done(); }
+});
+
+test("/restart-acp while OpenCode runs a tool: a /btw in between does not use up the continuation's error", async () => {
+  const { agents, model, done } = respawning();
+  try {
+    const hist = [SYS, user("lee x")];
+    const r1 = run(model, opts(hist, { session: "ses_lc8" }));
+    await waitFor(() => agents.length === 1);
+    const ns = await agents[0].next("newSession");
+    await agents[0].next("prompt");
+    agents[0].callTool(ns.sessionId, "read", { path: "x" }).catch(() => {});
+    const [tc] = callsOf(await within(r1.done, 2000, "tool step"));
+    await model.restart();
+    const cont = [...hist, asst(call(tc.toolCallId, "read", { path: "x" })), result(tc.toolCallId, "read", "contenido")];
+    const b = run(model, opts([...cont, user("¿qué ha pasado?")], { session: "ses_lc8", extra: { requestKind: "generate" } }));
+    await waitFor(() => agents.length === 2);
+    const side = await agents[1].next("newSession");
+    await agents[1].next("prompt");
+    await agents[1].chunk(side.sessionId, "se reinició");
+    agents[1].endTurn(side.sessionId);
+    assert.equal(textOf(await within(b.done, 2000, "side question")), "se reinició");
+    await assert.rejects(run(model, opts(cont, { session: "ses_lc8" })).done, /restarted/);
   } finally { done(); }
 });
 

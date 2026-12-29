@@ -88,6 +88,28 @@ test("pointer: a changed system prompt keeps the session; the next prompt opens 
   } finally { done(); }
 });
 
+test("pointer: a /btw has the instructions from the session it forks; with none to fork, they go along", async () => {
+  const { agent, model, done } = setup({ claudeCode: POINTER });
+  try {
+    const hist = [sys("You are the build agent."), user("hola")];
+    const a = await first(agent, model, hist, { session: "ses_p20" });
+    await reply(agent, a.sid, a.r);
+    const ask = (session) => run(model, opts([...hist, asst("ok"), user("¿y?")], { session, extra: { requestKind: "generate" } }));
+    const r1 = ask("ses_p20");
+    const fork = await agent.next("forkSession");
+    assert.equal(fork.meta.systemPrompt, FIXED);
+    const p1 = await agent.next("prompt");
+    assert.equal(p1.text, "¿y?");
+    await reply(agent, p1.sessionId, r1);
+    const r2 = ask("ses_p21");
+    const ns = await agent.next("newSession");
+    assert.equal(ns.meta.systemPrompt, FIXED);
+    const p2 = await agent.next("prompt");
+    assert.match(p2.text, /^<operator_instructions>\n[\s\S]*You are the build agent\.[\s\S]*¿y\?$/);
+    await reply(agent, p2.sessionId, r2);
+  } finally { done(); }
+});
+
 test("pointer: Claude Code's PWD is the session's working directory", async () => {
   const { agent, model, done } = setup({ cwd: null, claudeCode: POINTER });
   try {

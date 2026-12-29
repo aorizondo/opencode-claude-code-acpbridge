@@ -638,7 +638,7 @@ test("BUG #8: two calls racing on one conversation never create an orphan sessio
     // the conversation keeps its tool-enabled session
     const r2 = run(model, { prompt: [SYS, user("hola"), asst("x"), user("dos")], tools: TOOLS, providerOptions: {} });
     const p2 = await agent.next("prompt", (e) => /dos/.test(e.text));
-    const mainSid = model["sessions"].get([...model["sessions"].keys()].find((k) => !k.endsWith(":notools"))).sessionId;
+    const mainSid = [...model["sessions"].values()][0].sessionId;
     assert.equal(p2.sessionId, mainSid);
     await reply(agent, mainSid, r2, "ok");
   } finally { done(); }
@@ -774,10 +774,22 @@ test("2c: a usage-limit failure becomes a clear, non-retryable error", async () 
   assert.ok(limitError(new Error("You've hit your session limit · resets 5pm")));
 });
 
+test("2c: OpenCode shows the text of every final error (it reads the response body, not the message)", async () => {
+  const { limitError, pairingError, restartError, streamError } = await import("../dist/provider/model.js");
+  const gone = streamError(new Error("Invalid params: `cwd` does not exist on the machine running the agent: /work/gone"));
+  for (const e of [limitError(new Error("Claude AI usage limit reached|1792700000")), pairingError("build", "opus"), restartError(), gone]) {
+    // OpenCode 2.6 turns the error into `new Response(e.responseBody, …)` and takes `error.message` from its JSON.
+    assert.equal(JSON.parse(e.responseBody ?? "{}").error?.message, e.message);
+    assert.match(e.message, /^Claude Code: /);
+  }
+});
+
 test("2c: a limit reported as an ACP error kind is recognised too", async () => {
   const { limitError } = await import("../dist/provider/model.js");
   const err = Object.assign(new Error("Internal error"), { data: { errorKind: "rate_limit" } });
   assert.ok(limitError(err));
+  const real = Object.assign(new Error("Internal error: You've hit your session limit · resets 7:20pm (America/Havana)"), { data: { errorKind: "rate_limit" } });
+  assert.match(limitError(real).message, /\(resets: 7:20pm \(America\/Havana\)\)\. /);
 });
 
 /** Rejects if `p` hasn't settled within `ms` — a hung stream fails fast and says so. */

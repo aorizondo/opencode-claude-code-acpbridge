@@ -56,6 +56,10 @@ export class McpHost {
     this.tools = tools;
   }
 
+  get toolList(): readonly McpToolDef[] {
+    return this.tools;
+  }
+
   /** A runtime is connected: a `toolsChanged` push can reach the agent. */
   get hasRuntime(): boolean {
     return this.sockets.size > 0;
