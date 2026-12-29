@@ -15,7 +15,7 @@ import { selectImport, renderImportList, buildTranscript, renderImported, import
 import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
 import { publishAgentRules } from "./bridge-rules.js";
 import { claudeAgentDefs, exclusiveMode, pairTarget, subagentDecision, isProviderModel, refString, type ModelRef, type PairingState } from "./pairing.js";
-import { agentFiles, listingState, nearestDirectory, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
+import { agentFiles, listingState, workingDirectory, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
 import { buildClaudeCodeOptions, claudeConfigDirOf, listingSources } from "../acp/claude-config.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
 import { contextWindowListeners, liveOrchestrators, modelSwitchListeners, type ModelSwitch } from "../provider/model.js";
@@ -302,7 +302,7 @@ export const ACPPlugin = Plugin.define({
         const claudeCtrl = opts.claudeCode ?? {};
         const listCustomAgents = opts.claudeAgents !== false;
         // The project's directory: the server process may have been started anywhere.
-        const cwd = opts.cwd ?? locationDir ?? process.cwd();
+        const cwd = workingDirectory(opts.cwd ?? locationDir ?? process.cwd());
         const configDir = claudeConfigDirOf(claudeCtrl, opts.env);
         const sources = listingSources(claudeCtrl);
         // Which models the agent offers depends on the backend too (a gateway's base URL, the plugin's env).
@@ -319,7 +319,7 @@ export const ACPPlugin = Plugin.define({
         // project's folder: that is where the agent looks for the project's own agents.
         const discoverNow = async (): Promise<{ models: DiscoveredAgent; agents: ListedAgent[] }> => {
           const fresh = await singleFlight(discoveryInflight, `${modelKey}\0${listingKey ?? ""}`, () =>
-            discoverAgent({ ...discOpts, cwd: nearestDirectory(cwd), listCustomAgents } as any));
+            discoverAgent({ ...discOpts, cwd, listCustomAgents } as any));
           const { customAgents: _listed, ...models } = fresh;
           writeCache("discovery.json", models, modelKey);
           const agents = fresh.customAgents ?? [];
@@ -338,12 +338,9 @@ export const ACPPlugin = Plugin.define({
             dbg("discovery from an expired cache — refreshing it in the background");
             [discovered, listed] = [known, knownAgents];
             const ids = (m: DiscoveredAgent) => (m.models ?? []).map((x) => x.id).join(",");
-            void refresh.then(
-              (fresh) => {
-                if (ids(fresh.models) !== ids(known)) log.note(`agent models changed (${ids(fresh.models) || "none"}): OpenCode lists them from the next start`);
-              },
-              (e) => dbg(`background discovery failed: ${e instanceof Error ? e.message : String(e)}`),
-            );
+            refresh.then((fresh) => {
+              if (ids(fresh.models) !== ids(known)) log.note(`agent models changed (${ids(fresh.models) || "none"}): OpenCode lists them from the next start`);
+            }).catch((e) => dbg(`background discovery failed: ${e instanceof Error ? e.message : String(e)}`));
           } else {
             try {
               const fresh = await refresh;
@@ -410,14 +407,18 @@ export const ACPPlugin = Plugin.define({
           const windowsKey = hash(JSON.stringify({ cd: configDir, b: opts.env?.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL, v: 1 }));
           let learned = readCacheEntryStale<Record<string, number>>("context-windows.json", windowsKey) ?? {};
           let windows = effectiveWindows(learned, opts.contextWindows);
+          // What OpenCode has without the plugin's figure: a learned window equal to it needs no reload.
+          // Not what the model was registered with: OpenCode caps Claude models itself (432k in 2.6.7).
+          const inEffect = new Map<string, number>();
           windowsTransform = await ctx.model.transform((editor) => {
-            for (const [id, size] of Object.entries(windows)) {
-              if (!ids.has(id) || !editor.get(providerId, id)) continue;
-              editor.update(providerId, id, (m) => { m.limit = { ...m.limit, context: size } as any; });
+            for (const id of ids) {
+              const model: any = editor.get(providerId, id);
+              if (!model) continue;
+              inEffect.set(id, Number(model.limit?.context) || 0);
+              const size = windows[id];
+              if (size) editor.update(providerId, id, (m) => { m.limit = { ...m.limit, context: size } as any; });
             }
           });
-          // The figure each model was registered with: a learned window equal to it needs no reload.
-          const registered = new Map(models.map((m) => [String(m.id), Number((m as any).limit?.context) || 0]));
           let reloadTimer: ReturnType<typeof setTimeout> | undefined;
           const onWindow = (modelId: string, size: number) => {
             if (disposed || !ids.has(modelId) || !(size > 0)) return;
@@ -427,7 +428,7 @@ export const ACPPlugin = Plugin.define({
               learned = updateCacheEntry<Record<string, number>>("context-windows.json", windowsKey, (prev) => ({ ...(prev ?? {}), [modelId]: size }));
             }
             const next = effectiveWindows(learned, opts.contextWindows);
-            const before = windows[modelId] ?? registered.get(modelId);
+            const before = windows[modelId] ?? inEffect.get(modelId);
             windows = next;
             if (next[modelId] === before) return;
             log.note(`context window of ${providerId}/${modelId}: ${size} tokens (reported by Claude Code)`);

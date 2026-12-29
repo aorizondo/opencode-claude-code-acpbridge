@@ -2,7 +2,7 @@
 // and stale-cache fallback when discovery fails so the provider still registers models.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -166,6 +166,38 @@ test("context windows: a reported window is cached, applied by the model transfo
     await cleanup();
   }
   assert.equal([...contextWindowListeners()].length, 0, "listener removed on dispose");
+});
+
+test("context windows: the first learned one is announced although OpenCode caps the model by itself", async () => {
+  const { contextWindowListeners } = await import("../dist/provider/model.js");
+  // OpenCode's own cap (432k on every Claude model, as of 2.6.7), in place before the plugin's transform.
+  const capped = () => ({ limit: { context: 432_000, output: 128_000 } });
+  const announced = {};
+  const editor = {
+    get: (_provider, _id) => capped(),
+    update: (_provider, id, fn) => { const m = capped(); fn(m); announced[id] = m.limit.context; },
+  };
+  let transform, reloads = 0;
+  const added = [];
+  const cleanup = await setupPlugin({
+    options: { ...loggedAgent().options, claudeAgents: false }, env: { REAL_FAKE: pathToFileURL(FAKE).href }, added,
+    model: {
+      transform: async (fn) => { transform = fn; fn(editor); return { dispose: async () => {} }; },
+      reload: async () => { reloads++; transform(editor); },
+    },
+  });
+  const report = async (size) => {
+    for (const fn of contextWindowListeners()) fn("default", size);
+    await new Promise((r) => setTimeout(r, 2200)); // reloads are put off 2 s, to go together
+  };
+  try {
+    const declared = added[0].models.find((m) => String(m.id) === "default").limit.context;
+    await report(declared);
+    assert.equal(reloads, 1, "the figure the provider declares is not the one OpenCode has");
+    assert.equal(announced.default, declared);
+    await report(declared);
+    assert.equal(reloads, 1, "announced already");
+  } finally { await cleanup(); }
 });
 
 test("followModelSwitch: OpenCode's session is moved to the model Claude Code went on with", async () => {
@@ -375,11 +407,41 @@ test("the agents are listed in the location's own folder, not where the server w
   assert.ok(nested.agents.includes("reviewer"), "from a folder inside it too");
 });
 
+test("a location reached through a link gets the agents of the folder it leads to", async () => {
+  const agent = loggedAgent([{ name: "reviewer" }]);
+  const [app, links] = [folder("team", "app"), folder()];
+  mkdirSync(join(app, "..", ".claude", "agents"), { recursive: true });
+  writeFileSync(join(app, "..", ".claude", "agents", "reviewer.md"), "You review.\n");
+  symlinkSync(app, join(links, "app"));
+  const { agents } = await load(agent, join(links, "app"));
+  assert.ok(agents.includes("reviewer"), `Claude Code looks from the real folder up: ${agents}`);
+  await load(agent, app);
+  assert.equal(agent.folders().length, 1, "one listing for both ways to the folder");
+});
+
 test("a location whose folder is gone still gets its models", async () => {
   const agent = loggedAgent();
   const { models } = await load(agent, join(root, "deleted"));
   assert.ok(models.length);
   assert.deepEqual(agent.folders(), [root], "discovered from the nearest folder that is there");
+});
+
+test("an unreadable expired cache doesn't take OpenCode down when it is refreshed in the background", async () => {
+  const agent = loggedAgent();
+  const dir = folder();
+  await load(agent, dir);
+  const file = join(homedir(), ".acp-model-provider", "discovery.json");
+  const cache = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...cache, ts: Date.now() - 2 * 60 * 60 * 1000, data: { ...cache.data, models: { id: "x" } } }));
+  const unhandled = [];
+  const note = (e) => unhandled.push(String(e));
+  process.on("unhandledRejection", note);
+  try {
+    await load(agent, dir);
+    for (let i = 0; i < 200 && agent.folders().length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(unhandled, []);
+  } finally { process.off("unhandledRejection", note); }
 });
 
 test("an expired listing of the agents registers at once and is refreshed in the background", async () => {

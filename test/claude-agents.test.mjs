@@ -2,7 +2,7 @@
 // found, and matching the names the agent lists (including `plugin:agent`).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -163,12 +163,19 @@ test("project agents: from the folder up to the repository's root, the nearest f
   assert.deepEqual(agentFiles({ configDir, cwd, sources: ["project", "user"] }), [near, top]);
 });
 
+/** What `git worktree add <worktree>` writes, in a repository whose common directory is `common`. */
+function linkWorktree(worktree, common) {
+  const gitDir = join(common, "worktrees", "wt");
+  write(join(gitDir, "commondir"), "../..\n");
+  write(join(gitDir, "gitdir"), `${join(worktree, ".git")}\n`);
+  write(join(worktree, ".git"), `gitdir: ${gitDir}\n`);
+}
+
 test("project agents: a linked worktree that brings none gets the main checkout's; a submodule doesn't", () => {
   const top = freshDir("wt");
   const [main, worktree, submodule] = ["main", "worktree", "main/lib"].map((d) => join(top, d));
   const files = (cwd) => agentFiles({ configDir: freshDir("wt-config"), cwd, sources: ["project"] });
-  write(join(main, ".git", "worktrees", "worktree", "commondir"), "../..\n");
-  write(join(worktree, ".git"), `gitdir: ${join(main, ".git", "worktrees", "worktree")}\n`);
+  linkWorktree(worktree, join(main, ".git"));
   mkdirSync(join(main, ".git", "modules", "lib"), { recursive: true });
   write(join(submodule, ".git"), "gitdir: ../.git/modules/lib\n");
   const inMain = write(join(main, ".claude", "agents", "a.md"), "a");
@@ -178,6 +185,22 @@ test("project agents: a linked worktree that brings none gets the main checkout'
   assert.deepEqual(files(submodule), []);
   const own = write(join(worktree, ".claude", "agents", "a.md"), "a");
   assert.deepEqual(files(worktree), [own], "its own copy is enough");
+  rmSync(join(worktree, ".claude"), { recursive: true });
+  assert.deepEqual(files(worktree), [inMain]);
+  // Moved by hand: the repository no longer knows it, and Claude Code doesn't take it for its worktree.
+  renameSync(worktree, `${worktree}-moved`);
+  assert.deepEqual(files(`${worktree}-moved`), []);
+});
+
+test("project agents: the worktree of a bare repository gets the bare repository's own, not those of the folder it is in", () => {
+  const top = freshDir("bare");
+  const [bare, worktree] = [join(top, "proj.git"), join(top, "wt")];
+  const files = () => agentFiles({ configDir: freshDir("bare-config"), cwd: worktree, sources: ["project"] });
+  linkWorktree(worktree, bare);
+  write(join(top, ".claude", "agents", "stranger.md"), "s");
+  assert.deepEqual(files(), []);
+  const inBare = write(join(bare, ".claude", "agents", "b.md"), "b");
+  assert.deepEqual(files(), [inBare]);
 });
 
 test("the home directory's .claude is the user's, never a project's; folders with nothing of their own share the listing", () => {
@@ -199,8 +222,16 @@ test("the home directory's .claude is the user's, never a project's; folders wit
     settings({ permissions: { allow: ["Bash(ls)"] } });
     assert.equal(stamp(project), stamp(a), "settings that have no say in the agents");
     settings({ enabledPlugins: { "tool@market": false } });
-    assert.notEqual(stamp(project), stamp(a), "a project can turn a plugin off, and its agents with it");
-    assert.equal(stamp(project), stamp(join(home, "project")), "the same project, from any folder of it");
+    const off = stamp(project);
+    assert.notEqual(off, stamp(a), "a project can turn a plugin off, and its agents with it");
+    assert.equal(off, stamp(join(home, "project")), "the same project, from any folder of it");
+    settings({ enabledPlugins: { "tool@market": true } });
+    assert.notEqual(stamp(project), off, "and on again");
+    settings({ enabledPlugins: { "tool@market": false }, permissions: { allow: ["Bash(ls)"] } });
+    assert.equal(stamp(project), off, "whatever else the file says");
+    const everywhere = stamp(a);
+    write(join(home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "tool@market": false } }));
+    assert.notEqual(stamp(a), everywhere, "the user's own settings turn plugins off too");
   } finally {
     process.env.HOME = saved;
   }
