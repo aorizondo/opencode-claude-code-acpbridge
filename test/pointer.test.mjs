@@ -29,7 +29,7 @@ function fromLink(ocSession) {
   const l = getLink(ocSession);
   return {
     resumeId: l.acpSessionId, resumeLen: l.sentHistoryLen, resumeConvKey: l.convKey, resumeIdPrefixes: l.idPrefixes,
-    resumeCwd: l.cwd, resumeSentHash: l.sentHash, resumeCheckpoints: l.checkpoints, resumeSysHash: l.sysHash,
+    resumeCwd: l.cwd, resumeSentHash: l.sentHash, resumeSentEnd: l.sentEnd, resumeCheckpoints: l.checkpoints, resumeSysHash: l.sysHash,
   };
 }
 

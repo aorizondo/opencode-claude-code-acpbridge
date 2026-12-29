@@ -13,7 +13,7 @@ function registryOptions(ses) {
   const l = getLink(ses);
   return {
     resumeId: l.acpSessionId, resumeLen: l.sentHistoryLen, resumeConvKey: l.convKey, resumeCwd: l.cwd,
-    resumeSentHash: l.sentHash, resumeSysHash: l.sysHash, resumeIdPrefixes: l.idPrefixes, resumeCheckpoints: l.checkpoints,
+    resumeSentHash: l.sentHash, resumeSentEnd: l.sentEnd, resumeSysHash: l.sysHash, resumeIdPrefixes: l.idPrefixes, resumeCheckpoints: l.checkpoints,
   };
 }
 

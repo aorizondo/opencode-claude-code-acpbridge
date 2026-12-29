@@ -49,7 +49,7 @@ import { DEBUG, logger } from "../log.js";
 import { record, recording, sanitizePrompt } from "./recorder.js";
 import {
   anchorsHash, anchorsOf, classifyAnchors, endsWithBridgeNotice, bridgeNoticeText, classifyHistory, firstUserText, hashText, historyOf, isTransient, knownExtent, msgKey,
-  pickCheckpoint, prefixHash, sharedExtent, stripInjected, systemText, verifiedCheckpoint, type Checkpoint,
+  pickCheckpoint, prefixHash, seenDespiteEdits, sentEnd, sharedExtent, stripInjected, systemText, verifiedCheckpoint, verifiedCheckpoints, type Checkpoint, type HistoryKind, type SentEnd,
 } from "./history.js";
 import { lastAssistantUuid, transcriptPath, userAfter } from "./transcript.js";
 
@@ -253,6 +253,8 @@ interface TurnState {
   sentKeys: string[];
   /** Same knowledge as anchors (historyMode shadow/v2): user messages + tool-call ids. */
   sentAnchors: string[];
+  /** How the history it comes from ended: proof that nothing was undone when plugins changed old messages. */
+  sentEnd?: SentEnd;
   /** `<system-reminder>`s already forwarded (they move around; send each once). */
   sentTransient: Set<string>;
   /** Factual context (OpenCode's `<env>` …) already sent, to send only deltas after. */
@@ -1203,6 +1205,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
             cls = { kind: "append", fromIndex: at };
           }
         }
+        if (cls.kind === "append" && cls.edited) t.checkpoints = verifiedCheckpoints(t.checkpoints, hist);
         if (cls.kind !== "append") {
           drop = cls.kind === "revert" ? "history reverted" : "history diverged (compaction/rollback)";
         } else {
@@ -1307,7 +1310,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       const resumeCwd = typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd();
       // The registry proves what the agent session holds (`sentHash`): a history that no
       // longer starts with it was rewound, and resuming would bring the undone turns back.
-      const rewound = typeof po.resumeSentHash === "string" && prefixHash(hist, resumeLen) !== po.resumeSentHash;
+      const held = this.registeredExtent(po, hist);
+      const rewound = !held;
+      if (held) resumeLen = held.len;
       if (!rewound && hist.length > resumeLen) {
         try {
           // Re-apply the clean-brain options and the system prompt on resume too. Without the
@@ -1325,7 +1330,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           sessionId = resumeId;
           replayFull = false;
           cwd = resumeCwd;
-          carriedCps = resumeCps;
+          carriedCps = held?.edited ? verifiedCheckpoints(resumeCps, hist) : resumeCps;
           seedSysHash = typeof po.resumeSysHash === "string" ? po.resumeSysHash : undefined;
           defaultEffort = ownEffort(resumed, meta);
           agentModel = configOption(resumed, "model");
@@ -1445,7 +1450,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (DEBUG && !replayFull) dbg(`resume — catch-up ${tail.length} msg(s)`);
     const ctxBlocks = this.contextBlocks(t, options.prompt, ctrl);
     // After the context blocks: the stored `sysHash` says what the transcript now holds.
-    this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key));
+    this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key), sentEnd(hist));
     const promptBlocks = [
       ...ctxBlocks,
       ...(tail.length ? this.blocksFor(tail, t, replayFull ? "replay" : "tail") : [{ type: "text", text: "" }]),
@@ -1602,7 +1607,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return {
       id: String(po.resumeId),
       cwd: typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd(),
-      from: typeof po.resumeLen === "number" ? po.resumeLen : 0,
+      from: this.registeredExtent(po, hist)?.len ?? (typeof po.resumeLen === "number" ? po.resumeLen : 0),
       waiting: [],
       prefixes: Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [],
     };
@@ -1816,11 +1821,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
 
   /** Keep the registry in step: where the agent session is up to (length + proof) and its
    *  rewind points, so a new process can resume it — or fork it at a revert. */
-  private persistLink(t: TurnState, len: number, anchorKeys: readonly string[]) {
+  private persistLink(t: TurnState, len: number, anchorKeys: readonly string[], end = t.sentEnd) {
     // Linking a side call's session would replace the conversation's own link, checkpoints and all.
     if (!t.ocSession || t.oneShot) return;
     setLink(t.ocSession, t.sessionId, len, t.convKey, t.ownPrefixes, t.cwd, {
       sentHash: anchorsHash(anchorKeys),
+      sentEnd: end,
       checkpoints: t.checkpoints.slice(-48),
       sysHash: t.sysHash,
     });
@@ -1990,6 +1996,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private markKnown(t: TurnState, hist: any[]) {
     t.sentKeys = hist.map((m) => msgKey(m));
     t.sentAnchors = anchorsOf(hist).map((a) => a.key);
+    t.sentEnd = sentEnd(hist);
   }
 
   private historyMode(ctrl: ClaudeCodeControl): "legacy" | "shadow" | "v2" {
@@ -1999,7 +2006,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   /** Legacy per-message keys or anchors, per `historyMode`. In `shadow` (the default
    *  while the anchor fingerprint proves itself on real sessions) both are computed, the
    *  legacy one decides, and every disagreement is logged for review. */
-  private classify(t: TurnState, hist: any[], keys: string[], ctrl: ClaudeCodeControl, options?: LanguageModelV3CallOptions) {
+  private classify(
+    t: TurnState, hist: any[], keys: string[], ctrl: ClaudeCodeControl, options?: LanguageModelV3CallOptions,
+  ): { kind: HistoryKind; fromIndex: number; edited?: boolean } {
     const mode = this.historyMode(ctrl);
     const legacy = classifyHistory(t.sentKeys, keys);
     if (mode === "legacy") return legacy;
@@ -2014,7 +2023,21 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         legacyKey: [t.sentKeys[legacy.fromIndex], keys[legacy.fromIndex]],
       });
     }
-    return mode === "v2" ? anchors : legacy;
+    const cls = mode === "v2" ? anchors : legacy;
+    // A history that opens with another message was compacted: that has its own handling.
+    if (cls.kind === "append" || anchors.kind === "append" || anchorsOf(hist)[0]?.key !== t.sentAnchors[0]) return cls;
+    const seen = seenDespiteEdits(t.sentEnd, hist);
+    return seen === undefined ? cls : { kind: "append", fromIndex: seen, edited: true };
+  }
+
+  /** How many messages of `hist` the registered session holds, by the proof the registry keeps of what it
+   *  was sent; undefined: some of it was undone, and resuming the session would bring it back. `edited`:
+   *  other plugins changed messages before that point. An entry without a proof is taken at its word. */
+  private registeredExtent(po: Record<string, any>, hist: any[]): { len: number; edited: boolean } | undefined {
+    const len = typeof po.resumeLen === "number" ? po.resumeLen : 0;
+    if (typeof po.resumeSentHash !== "string" || prefixHash(hist, len) === po.resumeSentHash) return { len, edited: false };
+    const seen = Array.isArray(po.resumeSentEnd?.users) ? seenDespiteEdits(po.resumeSentEnd, hist) : undefined;
+    return seen === undefined ? undefined : { len: seen, edited: true };
   }
 
   /** Send a prompt as the session's newest generation. Completions of older ones — a

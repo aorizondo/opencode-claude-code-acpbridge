@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setup, opts, run, sys, user, asst, decisions } from "./helpers.mjs";
+import { setup, opts, run, sys, user, asst, call, result, callsOf, decisions } from "./helpers.mjs";
 
-const { msgKey, userText, firstUserText, anchorsOf, sharedExtent, forkUsesCursor } = await import("../dist/provider/history.js")
+const { msgKey, userText, firstUserText, anchorsOf, sharedExtent, sentEnd, seenDespiteEdits, forkUsesCursor } = await import("../dist/provider/history.js")
   .then(async (h) => ({ ...h, forkUsesCursor: (await import("../dist/provider/model.js")).forkUsesCursor }));
 const { getLink } = await import("../dist/plugin/sessions.js");
 
@@ -180,7 +180,7 @@ function fromLink(ocSession) {
   const l = getLink(ocSession);
   return {
     resumeId: l.acpSessionId, resumeLen: l.sentHistoryLen, resumeConvKey: l.convKey, resumeIdPrefixes: l.idPrefixes, resumeCwd: l.cwd,
-    resumeSentHash: l.sentHash, resumeCheckpoints: l.checkpoints,
+    resumeSentHash: l.sentHash, resumeSentEnd: l.sentEnd, resumeCheckpoints: l.checkpoints,
   };
 }
 
@@ -236,6 +236,277 @@ test("after a restart: a rewound history with no verifiable rewind point starts 
     assert.match(p.text, /uno/);
     await reply(n.agent, ns.sessionId, r, "R3");
   } finally { n.done(); }
+});
+
+// ---------------------------------------------------------------- what other plugins do to the requests
+
+/** What a plugin adds at the end of a request without storing it (opencode-apex: the plan, on every
+ *  step). The next request has another copy at its own end, and none here. */
+const note = (v) => user(`[plan v${v}] step ${v} in progress`);
+
+/** A turn whose agent ran a tool: OpenCode sends the result, whatever `extras` holds, and gets the
+ *  answer. Returns the history as OpenCode has it stored: with no `extras` that is a plugin's. */
+async function toolTurn(s, session, hist, extras, stored = []) {
+  const t = await first(s.agent, s.model, [SYS, ...hist], { session });
+  s.agent.callTool(t.sid, "bash", { command: "make" }).catch(() => {});
+  const [c] = callsOf(await t.r.done);
+  const loop = [...hist, asst(call(c.toolCallId, "bash")), result(c.toolCallId, "bash", "ok")];
+  const r = run(s.model, opts([SYS, ...loop, ...extras], { session }));
+  for (const _ of extras.slice(0, 1)) await s.agent.next("prompt", (e) => e.sessionId === t.sid && e.text !== t.p.text);
+  await reply(s.agent, t.sid, r, "hecho");
+  return { sid: t.sid, loop, hist: [...loop, ...stored, asst("hecho")] };
+}
+const opened = (agent) => agent.log.filter((e) => ["newSession", "forkSession", "resumeSession"].includes(e.type)).map((e) => e.type);
+
+for (const historyMode of ["v2", "shadow"]) {
+  test(`${historyMode}: a plugin's note that is gone from the history is no revert`, async () => {
+    const ses = `ses_note_${historyMode}`;
+    const { agent, model, done } = setup({ claudeCode: { historyMode } });
+    try {
+      const t1 = await first(agent, model, [SYS, user("uno"), note(1)], { session: ses });
+      await reply(agent, t1.sid, t1.r, "R1");
+      const r2 = run(model, opts([SYS, user("uno"), asst("R1"), user("dos"), note(2)], { session: ses }));
+      const p2 = await agent.next("prompt", (e) => /dos/.test(e.text));
+      assert.equal(p2.sessionId, t1.sid);
+      assert.doesNotMatch(p2.text, /uno|R1|plan v1/, "only what is new");
+      assert.match(p2.text, /plan v2/);
+      await reply(agent, t1.sid, r2, "R2");
+      assert.deepEqual(opened(agent), ["newSession"]);
+      assert.deepEqual((await decisions(ses)).map((x) => x.decision), ["new", "reuse"]);
+    } finally { done(); }
+  });
+}
+
+test("a plugin's note sent with a tool's result is no revert in the next turn", async () => {
+  const s = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const { sid, hist } = await toolTurn(s, "ses_note_tool", [user("uno")], [note(1)]);
+    const r2 = run(s.model, opts([SYS, ...hist, user("dos"), note(2)], { session: "ses_note_tool" }));
+    const p2 = await s.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(p2.sessionId, sid);
+    assert.doesNotMatch(p2.text, /uno|hecho|make|plan v1/, "only what is new");
+    await reply(s.agent, sid, r2, "R2");
+    assert.deepEqual(opened(s.agent), ["newSession"]);
+  } finally { s.done(); }
+});
+
+test("a message steered in next to a plugin's note is still known", async () => {
+  const s = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const steer = user("usa la rama dev");
+    const { sid, hist } = await toolTurn(s, "ses_note_steer", [user("uno")], [steer, note(1)], [steer]);
+    const r2 = run(s.model, opts([SYS, ...hist, user("dos"), note(2)], { session: "ses_note_steer" }));
+    const p2 = await s.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(p2.sessionId, sid);
+    assert.doesNotMatch(p2.text, /rama dev|hecho|plan v1/);
+    await reply(s.agent, sid, r2, "R2");
+    assert.deepEqual(opened(s.agent), ["newSession"]);
+  } finally { s.done(); }
+});
+
+test("after a restart: a plugin's note that is gone from the history is no revert", async () => {
+  const s = setup({ claudeCode: { historyMode: "v2" } });
+  const { sid, hist } = await toolTurn(s, "ses_note_reg", [user("uno")], [note(1)]);
+  const extra = fromLink("ses_note_reg");
+  s.done();
+  const n = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const r = run(n.model, opts([SYS, ...hist, user("dos"), note(2)], { session: "ses_note_reg", extra }));
+    const p = await n.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(p.sessionId, sid);
+    assert.doesNotMatch(p.text, /uno|hecho|make|plan v1/, "only what is new");
+    await reply(n.agent, sid, r, "R2");
+    assert.deepEqual(opened(n.agent), ["resumeSession"]);
+  } finally { n.done(); }
+});
+
+test("a message that was steered in and then undone is a revert, with or without a note next to it", async () => {
+  for (const [i, extras] of [[user("usa la rama dev")], [user("usa la rama dev"), note(1)]].entries()) {
+    const ses = `ses_undone_${i}`;
+    const s = setup({ claudeCode: { historyMode: "v2" } });
+    const { sid, loop } = await toolTurn(s, ses, [user("uno")], extras, extras.slice(0, 1));
+    const extra = fromLink(ses);
+    const undone = [SYS, ...loop, user("usa main"), note(2)];
+    const r2 = run(s.model, opts(undone, { session: ses }));
+    const p2 = await s.agent.next("prompt", (e) => /usa main/.test(e.text));
+    assert.notEqual(p2.sessionId, sid, "the session that was told the undone message is not used again");
+    await reply(s.agent, p2.sessionId, r2, "R2");
+    s.done();
+    const n = setup({ claudeCode: { historyMode: "v2" } });
+    try {
+      const r = run(n.model, opts(undone, { session: ses, extra }));
+      const p = await n.agent.next("prompt", (e) => /usa main/.test(e.text));
+      assert.ok(!opened(n.agent).includes("resumeSession"), "nor resumed");
+      await reply(n.agent, p.sessionId, r, "R2");
+    } finally { n.done(); }
+  }
+});
+
+test("the last message undone is a revert although a note followed it", async () => {
+  const { agent, model, done } = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const t1 = await first(agent, model, [SYS, user("uno"), note(1)], { session: "ses_undone_last" });
+    await reply(agent, t1.sid, t1.r, "R1");
+    const r2 = run(model, opts([SYS, user("uno"), asst("R1"), user("dos"), note(2)], { session: "ses_undone_last" }));
+    await agent.next("prompt", (e) => /dos/.test(e.text));
+    await reply(agent, t1.sid, r2, "R2");
+    const r3 = run(model, opts([SYS, user("uno"), asst("R1"), user("tres"), note(3)], { session: "ses_undone_last" }));
+    const p3 = await agent.next("prompt", (e) => /tres/.test(e.text));
+    assert.notEqual(p3.sessionId, t1.sid);
+    await reply(agent, p3.sessionId, r3, "R3");
+  } finally { done(); }
+});
+
+/** opencode-apex redacts a secret in the old messages too once it is saved (and shows it again for a while
+ *  after a restart), and takes away the turns that only served one of its notes. */
+const OLD = [user("uno"), asst("R0"), user("la clave es hunter2"), asst("vale"), user("dos")];
+const EDITS = {
+  rewritten: (hist) => hist.map((m) => (/hunter2/.test(JSON.stringify(m)) ? user("la clave es [SECRET:clave]") : m)),
+  hidden: (hist) => hist.filter((m) => !/hunter2|vale/.test(JSON.stringify(m))),
+};
+
+for (const [edit, change] of Object.entries(EDITS)) {
+  for (const historyMode of ["v2", "shadow"]) {
+    test(`${historyMode}: an old message ${edit} by a plugin is no revert while the agent's last tool call is there`, async () => {
+      const ses = `ses_old_${edit}_${historyMode}`;
+      const s = setup({ claudeCode: { historyMode } });
+      try {
+        const { sid, hist } = await toolTurn(s, ses, OLD, []);
+        const r2 = run(s.model, opts([SYS, ...change(hist), user("tres")], { session: ses }));
+        const p2 = await s.agent.next("prompt", (e) => /tres/.test(e.text));
+        assert.equal(p2.sessionId, sid);
+        assert.equal(p2.text.trim(), "tres", "only what is new");
+        await reply(s.agent, sid, r2, "R3");
+        assert.deepEqual(opened(s.agent), ["newSession"]);
+      } finally { s.done(); }
+    });
+  }
+
+  test(`after a restart: an old message ${edit} by a plugin is no revert either`, async () => {
+    const ses = `ses_old_${edit}_reg`;
+    const s = setup({ claudeCode: { historyMode: "v2" } });
+    const { sid, hist } = await toolTurn(s, ses, OLD, []);
+    const extra = fromLink(ses);
+    s.done();
+    const n = setup({ claudeCode: { historyMode: "v2" } });
+    try {
+      const r = run(n.model, opts([SYS, ...change(hist), user("tres")], { session: ses, extra }));
+      const p = await n.agent.next("prompt", (e) => /tres/.test(e.text));
+      assert.equal(p.sessionId, sid);
+      assert.doesNotMatch(p.text, /uno|R0|clave|vale|dos|hecho|make/, "only what is new");
+      await reply(n.agent, sid, r, "R3");
+      assert.deepEqual(opened(n.agent), ["resumeSession"]);
+    } finally { n.done(); }
+  });
+}
+
+test("a turn stopped before the agent said anything is no revert: the plugin's note is further down now", async () => {
+  const ses = "ses_note_stopped";
+  const s = setup({ claudeCode: { historyMode: "v2" } });
+  const t = await first(s.agent, s.model, [SYS, user("uno")], { session: ses });
+  s.agent.callTool(t.sid, "bash", { command: "make" }).catch(() => {});
+  const [c] = callsOf(await t.r.done);
+  const loop = [user("uno"), asst(call(c.toolCallId, "bash")), result(c.toolCallId, "bash", "ok")];
+  const reader = (await s.model.doStream(opts([SYS, ...loop, note(1)], { session: ses }))).stream.getReader();
+  await s.agent.next("prompt", (e) => /plan v1/.test(e.text));
+  await reader.cancel();
+  await s.agent.next("cancel");
+  s.agent.endTurn(t.sid, { stopReason: "cancelled" });
+  const extra = fromLink(ses);
+  const next = [SYS, ...loop, user("dos"), note(1)];
+  const r2 = run(s.model, opts(next, { session: ses }));
+  const p2 = await s.agent.next("prompt", (e) => /dos/.test(e.text));
+  assert.equal(p2.sessionId, t.sid);
+  assert.doesNotMatch(p2.text, /uno|make/, "only what is new");
+  await reply(s.agent, t.sid, r2, "R2");
+  assert.deepEqual(opened(s.agent), ["newSession"]);
+  s.done();
+  const n = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const r = run(n.model, opts(next, { session: ses, extra }));
+    const p = await n.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(p.sessionId, t.sid);
+    assert.doesNotMatch(p.text, /uno|make/, "only what is new");
+    await reply(n.agent, t.sid, r, "R2");
+    assert.deepEqual(opened(n.agent), ["resumeSession"]);
+  } finally { n.done(); }
+});
+
+test("a message that turns up before the agent's last tool call still reaches it", async () => {
+  const ses = "ses_inserted";
+  const s = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const { hist } = await toolTurn(s, ses, OLD, []);
+    const r2 = run(s.model, opts([SYS, ...hist.slice(0, 2), user("usa la rama dev"), ...hist.slice(2), user("tres")], { session: ses }));
+    const p2 = await s.agent.next("prompt", (e) => /tres/.test(e.text));
+    assert.match(p2.text, /rama dev/);
+    await reply(s.agent, p2.sessionId, r2, "R3");
+  } finally { s.done(); }
+});
+
+for (const restart of [false, true]) test(`after a plugin hid old messages${restart ? " and a restart" : ""}, undoing never rewinds to a point that lacks a turn`, async () => {
+  const ses = `ses_shifted_${restart}`;
+  const { configDir, dir } = transcriptDir();
+  const open = () => setup({ claudeCode: { historyMode: "v2", configDir }, agent: { agentInfo: { name: "claude-agent-acp", version: "0.112.0" } } });
+  let s = open();
+  try {
+    // OLD's hidden pair makes every later index two less than when its rewind point was taken.
+    const { sid, hist } = await toolTurn(s, ses, OLD, []);
+    const file = join(dir, `${sid}.jsonl`);
+    let known = hist;
+    const turn = async (text, prev = known) => {
+      appendFileSync(file, line({ type: "assistant", uuid: `before-${text}` }));
+      const r = run(s.model, opts([SYS, ...prev, user(text)], { session: ses, extra: fromLink(ses) }));
+      const p = await s.agent.next("prompt", (e) => e.text.trimEnd().endsWith(text));
+      appendFileSync(file, line({ type: "user", uuid: `u-${text}`, message: { role: "user", content: [{ type: "text", text }] } }));
+      await reply(s.agent, p.sessionId, r, `R-${text}`);
+      known = [...prev, user(text), asst(`R-${text}`)];
+      return p;
+    };
+    await turn("tres");
+    await turn("cuatro");
+    if (restart) {
+      s.done();
+      s = open();
+    }
+    assert.equal((await turn("cinco", EDITS.hidden(known))).sessionId, sid, "hiding them is no revert");
+    const undone = known.slice(0, known.findIndex((m) => /"cuatro"/.test(JSON.stringify(m))));
+    const before = opened(s.agent).length;
+    const p = await turn("otra", undone);
+    assert.equal(opened(s.agent).length, before + 1, "undoing is");
+    const { cursorId } = s.agent.log.filter((e) => e.type === "forkRaw").at(-1)?.params ?? {};
+    const told = `${cursorId ?? ""} ${p.text}`;
+    assert.ok(/before:u-cuatro/.test(told) || /tres/.test(p.text), `the fork holds "tres" or is told it (${told})`);
+  } finally { s.done(); }
+});
+
+test("seenDespiteEdits: what proves that nothing was undone", () => {
+  const X = [asst(call("acp_0123456789_1", "bash")), result("acp_0123456789_1", "bash", "ok")];
+  const Y = [asst(call("acp_0123456789_2", "bash")), result("acp_0123456789_2", "bash", "ok")];
+  const other = [asst(call("call_0", "bash")), result("call_0", "bash", "ok")];
+  const seen = (sent, hist) => seenDespiteEdits(sentEnd(sent), hist);
+  const [a, b, c, z] = ["a", "b", "c", "z"].map((t) => user(t));
+  // the last tool call is there: what is before it is, whatever it says
+  assert.equal(seen([a, asst("1"), b, ...X], [z, asst("1"), b, ...X, asst("2"), c]), 5);
+  assert.equal(seen([a, asst("1"), b, ...X], [b, ...X, asst("2"), c]), 3);
+  assert.equal(seen([a, asst("1"), b, ...X, c], [z, asst("1"), b, ...X, c, asst("2"), b]), 6);
+  // a message further down than it was: a note after a tool's result, never what the agent was asked last
+  assert.equal(seen([a, ...X, note(1)], [a, ...X, c, note(1)]), 3);
+  assert.equal(seen([a, asst("1"), b], [a, asst("1"), c, b]), undefined);
+  // it is not, or something new came in before it
+  assert.equal(seen([a, ...X, asst("1"), b, ...Y], [a, ...X, asst("1"), c]), undefined);
+  assert.equal(seen([a, ...X], [a, z, ...X, c]), undefined);
+  // what came after it is compared
+  assert.equal(seen([a, ...X, asst("1"), b, asst("2"), c], [z, ...X, asst("1"), b, asst("2"), c, asst("3"), a]), 7);
+  assert.equal(seen([a, ...X, asst("1"), b, asst("2"), c], [a, ...X, asst("1"), z, asst("2"), c, asst("3"), a]), undefined);
+  assert.equal(seen([a, ...X, asst("1"), b, ...other, c], [z, ...X, asst("1"), b, ...other, c, asst("3"), a]), 8);
+  // another provider's ids may repeat: they prove nothing
+  assert.equal(seen([a, ...other], [z, ...other, asst("1"), b]), undefined);
+  // a new session: no tool call yet
+  assert.equal(seen([a, note(1)], [a, asst("1"), b, note(2)]), 1);
+  assert.equal(seen([a, note(1)], [b, asst("1"), c]), undefined);
+  assert.equal(seen([a], [z, asst("1"), b]), undefined);
+  assert.equal(seenDespiteEdits(undefined, [a]), undefined);
 });
 
 // ---------------------------------------------------------------- split replay

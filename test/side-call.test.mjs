@@ -25,7 +25,7 @@ function link(session) {
   if (!l) return {};
   return {
     resumeId: l.acpSessionId, resumeLen: l.sentHistoryLen, resumeConvKey: l.convKey, resumeCwd: l.cwd,
-    resumeSentHash: l.sentHash, resumeSysHash: l.sysHash, resumeIdPrefixes: l.idPrefixes, resumeCheckpoints: l.checkpoints,
+    resumeSentHash: l.sentHash, resumeSentEnd: l.sentEnd, resumeSysHash: l.sysHash, resumeIdPrefixes: l.idPrefixes, resumeCheckpoints: l.checkpoints,
   };
 }
 const question = (q) => user(`The user is asking a quick side question about the conversation so far. Do not call any tools and do not take any actions.\n\n${q}`);
@@ -310,6 +310,30 @@ test("/btw with no live session forks the registered one; it neither resumes it 
     assert.equal(s.agent.log.some((e) => e.type === "resumeSession"), false);
     assert.equal(s.model["sessions"].size, 0);
     assert.deepEqual(getLink("ses_sc10"), before);
+  } finally { s.done(); }
+});
+
+test("/btw with no live session tells the fork what another model did, also after a plugin hid old messages", async () => {
+  const s1 = setup(V2);
+  const old = [SYS, user("uno"), asst("R0"), user("apunta esto"), asst("apuntado"), user("lee x")];
+  const t1 = await start(s1, old, "ses_sc43");
+  const pending = s1.agent.callTool(t1.sid, "read", { path: "x" });
+  const [c] = callsOf(await t1.r.done);
+  const hist = [...old, asst(call(c.toolCallId, "read", { path: "x" })), result(c.toolCallId, "read", "CONTENIDO")];
+  const r2 = run(s1.model, main(hist, "ses_sc43"));
+  await pending;
+  await reply(s1, t1.sid, r2, "leído");
+  s1.done();
+  const s = setup(V2); // OpenCode restarted
+  try {
+    const now = [...hist.filter((m) => !/apunta/.test(JSON.stringify(m))), asst("leído"), user("borra el índice"), asst("borrado")];
+    const b = run(s.model, btw(now, "¿qué se borró?", "ses_sc43"));
+    const fork = await s.agent.next("forked");
+    assert.equal(fork.from, t1.sid);
+    const p = await s.agent.next("prompt");
+    assert.match(p.text, /borra el índice[\s\S]*borrado[\s\S]*¿qué se borró\?$/);
+    assert.doesNotMatch(p.text, /lee x|CONTENIDO|leído/);
+    await reply(s, p.sessionId, b, "el índice");
   } finally { s.done(); }
 });
 
@@ -628,6 +652,20 @@ test("the messages OpenCode keeps out of the summary reach the session that wrot
     assert.equal(p.sessionId, t1.sid);
     assert.match(p.text, /\[User\]: dos[\s\S]*tres$/);
     await reply(s, t1.sid, r2, "R2");
+  } finally { s.done(); }
+});
+
+test("a checkpoint that leaves the last tool call in the history still reaches the session", async () => {
+  const s = setup(V2);
+  try {
+    const t = await toolStep(s, "ses_sc44");
+    const r1 = run(s.model, main(t.hist, "ses_sc44"));
+    await t.pending;
+    await reply(s, t.sid, r1, "leído");
+    const r2 = run(s.model, main([SYS, user(CKPT), ...t.hist.slice(2), asst("leído"), user("dos")], "ses_sc44"));
+    const p = await s.agent.next("prompt", (e) => /dos$/.test(e.text));
+    assert.match(p.text, /conversation-checkpoint[\s\S]*Resumen[\s\S]*dos$/);
+    await reply(s, p.sessionId, r2, "R2");
   } finally { s.done(); }
 });
 

@@ -239,6 +239,82 @@ export function knownExtent(sent: readonly string[], hist: readonly any[]): numb
   return extent;
 }
 
+/** How the history of a request ended: what tells later, when the history no longer starts with what the
+ *  agent was sent, a message the user undid from what other plugins do to the requests. They rewrite or
+ *  hide old messages (opencode-apex redacts a secret in all of them once it is saved, and shows it again
+ *  for a while after a restart) and add notes that are never stored (its plan, on every step). */
+export interface SentEnd {
+  /** The agent's last tool call (its anchor key) and how many user messages came before it. */
+  call?: string;
+  before?: number;
+  /** The anchors between it (or the start) and the user messages the request ended with, and their hash. */
+  n: number;
+  h: string;
+  /** Anchor keys of those last user messages: nobody had answered them yet. */
+  users: string[];
+  /** What came right before them was a tool's result, not the agent's text. */
+  tool: boolean;
+}
+
+/** A tool call minted by the bridge: no two share an id (other providers may number theirs). */
+const OWN_CALL = /^[cr]:acp_[0-9a-f]+_\d+$/;
+const isUserKey = (key: string) => key.startsWith("u:");
+
+export function sentEnd(hist: readonly any[]): SentEnd {
+  let from = hist.length;
+  while (from > 0 && hist[from - 1].role === "user") from--;
+  const anchors = anchorsOf(hist);
+  const before = anchors.filter((a) => a.at < from).map((a) => a.key);
+  let last = before.length - 1;
+  while (last >= 0 && !OWN_CALL.test(before[last])) last--;
+  const rest = before.slice(last + 1);
+  return {
+    ...(last >= 0 ? { call: before[last], before: before.slice(0, last).filter(isUserKey).length } : {}),
+    n: rest.length,
+    h: anchorsHash(rest),
+    users: anchors.slice(before.length).map((a) => a.key),
+    tool: hist[from - 1]?.role === "tool",
+  };
+}
+
+/** How many messages of `hist` the agent has seen, when it no longer starts with what the agent was sent
+ *  but nothing was undone; undefined when that isn't proven. Undoing cuts the history at a user message
+ *  and takes all that follows along, so what is still there vouches for what came before it:
+ *   - the agent's last tool call, for everything before it, whatever its text says now;
+ *   - the answer to the messages the request ended with, for them: the ones missing were a plugin's
+ *     notes. So were those that now come after a new message: what is undone doesn't come back. */
+export function seenDespiteEdits(end: SentEnd | undefined, hist: readonly any[]): number | undefined {
+  if (!end) return undefined;
+  const anchors = anchorsOf(hist);
+  let from = 0;
+  if (end.call) {
+    from = anchors.findIndex((a) => a.key === end.call) + 1;
+    // Undone with its turn. Or more messages before it than there were: the agent hasn't seen one of them.
+    if (!from || anchors.slice(0, from).filter((a) => isUserKey(a.key)).length > (end.before ?? 0)) return undefined;
+  }
+  const upTo = from + end.n;
+  if (anchorsHash(anchors.slice(from, upTo).map((a) => a.key)) !== end.h) return undefined;
+  let i = upTo > 0 ? anchors[upTo - 1].at + 1 : 0;
+  if (!end.tool) while (hist[i]?.role === "assistant") i++; // the text those last messages came after
+  let seen = i;
+  const missing = [...end.users];
+  let next = 0;
+  for (; hist[i]?.role === "user"; i++) {
+    if (isTransient(hist[i])) continue;
+    const at = missing.indexOf(anchorsOf([hist[i]])[0].key, next);
+    if (at < 0) break;
+    missing.splice(at, 1);
+    next = at;
+    seen = i + 1;
+  }
+  if (!missing.length) return seen;
+  // After the agent's text, one of them at least was what made OpenCode ask: a note alone doesn't.
+  if (!end.tool && missing.length === end.users.length) return undefined;
+  if (hist[i]?.role === "assistant") return i;
+  const later = new Set(anchorsOf(hist.slice(i)).map((a) => a.key));
+  return missing.every((key) => later.has(key)) ? seen : undefined;
+}
+
 /** A point of the agent's session the conversation can be rewound to. `at` is the index (in
  *  the non-system history) of the message that opened the turn that FOLLOWS the point, `uuid`
  *  the last transcript entry before that turn, `sid` the agent session whose transcript holds
@@ -258,14 +334,19 @@ export function pickCheckpoint(cps: readonly Checkpoint[], extent: number): Chec
   return best;
 }
 
-/** The latest checkpoint whose recorded prefix hash still matches the incoming history — what
- *  lets a process that never saw the turns (restart, idle eviction) rewind to a revert point. */
-export function verifiedCheckpoint(cps: readonly Checkpoint[], hist: readonly any[]): Checkpoint | undefined {
+/** The checkpoints whose recorded prefix hash still matches the incoming history: the ones that are where
+ *  they say, also for a process that never saw the turns, or once messages before them are gone. */
+export function verifiedCheckpoints(cps: readonly Checkpoint[], hist: readonly any[]): Checkpoint[] {
   const anchors = anchorsOf(hist);
-  const sorted = [...cps].filter((c) => c.h && c.at <= hist.length).sort((a, b) => b.at - a.at);
-  for (const c of sorted) {
+  return cps.filter((c) => {
+    if (!c.h || c.at > hist.length) return false;
     const n = anchors.filter((a) => a.at < c.at).length;
-    if (anchorsHash(anchors.slice(0, n).map((a) => a.key)) === c.h) return c;
-  }
-  return undefined;
+    return anchorsHash(anchors.slice(0, n).map((a) => a.key)) === c.h;
+  });
+}
+
+/** The latest of them — what lets a process that never saw the turns (restart, idle eviction)
+ *  rewind to a revert point. */
+export function verifiedCheckpoint(cps: readonly Checkpoint[], hist: readonly any[]): Checkpoint | undefined {
+  return pickCheckpoint(verifiedCheckpoints(cps, hist), hist.length);
 }

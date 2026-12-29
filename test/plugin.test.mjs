@@ -102,3 +102,31 @@ test("memory access: the evaluate hook exists only while Claude Code's auto memo
   assert.equal(await evaluateHooks({ memoryAccess: true }), 1);
   assert.equal(await evaluateHooks({ claudeCode: { autoMemory: true }, memoryAccess: false }), 0);
 });
+
+test("a request carries what the registry keeps of its session, proof included", async () => {
+  const { setLink } = await import("../dist/plugin/sessions.js");
+  const { sentEnd } = await import("../dist/provider/history.js");
+  const hooks = [];
+  const disposable = () => ({ dispose: async () => {} });
+  const cleanup = await ACPPlugin.setup({
+    session: {
+      hook: async (name, cb, opts) => { hooks.push({ name, cb, providerID: opts?.providerID }); return disposable(); },
+      get: async () => ({ location: { directory: "/work/app" } }),
+    },
+    event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
+    permission: { hook: async () => disposable() },
+    tool: { hook: async () => disposable() },
+  });
+  try {
+    const end = sentEnd([{ role: "user", content: [{ type: "text", text: "uno" }] }]);
+    const checkpoints = [{ at: 2, uuid: "a-1", sid: "claude-1", h: "1:x" }];
+    setLink("ses_linked", "claude-1", 7, "conv", ["acp_0123456789_"], "/work/app", { sentHash: "7:y", sentEnd: end, checkpoints, sysHash: "s" });
+    const event = { sessionID: "ses_linked", model: { providerID: "acp" }, agent: "build", tools: {}, options: {}, system: [], messages: [] };
+    await hooks.find((h) => h.name === "context" && h.providerID === "acp").cb(event);
+    const sent = Object.fromEntries(Object.entries(event.options).filter(([k]) => k.startsWith("resume")));
+    assert.deepEqual(sent, {
+      resumeId: "claude-1", resumeLen: 7, resumeConvKey: "conv", resumeIdPrefixes: ["acp_0123456789_"], resumeCwd: "/work/app",
+      resumeSentHash: "7:y", resumeSentEnd: end, resumeCheckpoints: checkpoints, resumeSysHash: "s",
+    });
+  } finally { await cleanup?.(); }
+});

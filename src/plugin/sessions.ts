@@ -7,6 +7,7 @@ import { readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { atomicWrite, withFileLock } from "./file-store.js";
+import type { SentEnd } from "../provider/history.js";
 
 const DIR = join(homedir(), ".acp-model-provider");
 const FILE = join(DIR, "sessions.json");
@@ -50,6 +51,9 @@ export interface SessionLink {
    *  that it was not rewound, which is why a revert no longer has to drop the link. Absent
    *  in older entries (those are still dropped on revert). */
   sentHash?: string;
+  /** How that history ended (see `SentEnd` in provider/history.ts): proof that nothing was undone when
+   *  other plugins changed old messages and `sentHash` no longer matches. */
+  sentEnd?: SentEnd;
   /** Rewind points of the session (see `Checkpoint` in provider/history.ts), the latest
    *  few: they survive a restart or an idle eviction, so a revert can still fork the
    *  Claude Code session instead of replaying the history into a new one. */
@@ -144,7 +148,7 @@ export function setLink(
   convKey?: string,
   idPrefixes?: string[],
   cwd?: string,
-  history?: { sentHash?: string; checkpoints?: SessionLink["checkpoints"]; sysHash?: string },
+  history?: Pick<SessionLink, "sentHash" | "sentEnd" | "checkpoints" | "sysHash">,
 ): void {
   try {
     update((all) => {
@@ -160,6 +164,7 @@ export function setLink(
       ...(idPrefixes?.length ? { idPrefixes: idPrefixes.slice(-8) } : {}),
       ...(cwd ? { cwd } : {}),
       ...(history?.sentHash ? { sentHash: history.sentHash } : {}),
+      ...(history?.sentEnd ? { sentEnd: history.sentEnd } : {}),
       ...(history?.checkpoints?.length ? { checkpoints: history.checkpoints.slice(-MAX_CHECKPOINTS) } : {}),
       ...(history?.sysHash ? { sysHash: history.sysHash } : {}),
     };
