@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.20.1] — 2026-12-29
+
 ### Fixed
 
 - **`/btw` was answered in the main conversation, and its panel failed.** OpenCode sends a side question
