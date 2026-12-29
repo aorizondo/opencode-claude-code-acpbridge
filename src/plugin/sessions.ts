@@ -38,9 +38,9 @@ export interface SessionLink {
    *  reused for an unrelated conversation, this lets the caller notice. Optional
    *  for backward compatibility with old registry entries. */
   convKey?: string;
-  /** Id prefixes the session minted (one per process that served it). After a restart
-   *  they mark which tool-calls in the history are the agent's own — already in its
-   *  session, so never replayed. Optional for backward compatibility. */
+  /** Id prefixes the session minted (one per process that served it), the latest first.
+   *  After a restart they mark which tool-calls in the history are the agent's own — already
+   *  in its session, so never replayed. Optional for backward compatibility. */
   idPrefixes?: string[];
   /** Directory the Claude Code session was created in: its transcript lives under that
    *  directory's slug, so it is resumed there. Absent in entries written before 0.11.3,
@@ -161,7 +161,7 @@ export function setLink(
       ts: Date.now(),
       ...(prev?.lastUsage ? { lastUsage: prev.lastUsage } : {}),
       ...(convKey ? { convKey } : {}),
-      ...(idPrefixes?.length ? { idPrefixes: idPrefixes.slice(-8) } : {}),
+      ...(idPrefixes?.length ? { idPrefixes: idPrefixes.slice(0, 8) } : {}),
       ...(cwd ? { cwd } : {}),
       ...(history?.sentHash ? { sentHash: history.sentHash } : {}),
       ...(history?.sentEnd ? { sentEnd: history.sentEnd } : {}),

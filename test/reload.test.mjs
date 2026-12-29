@@ -10,7 +10,6 @@ const { liveOrchestrators } = await import("../dist/provider/model.js");
 const SYS = sys("You are the build agent.");
 const NOTE = "<plan>\n1. leer x\n</plan>";
 const GO_ON = /continue from where you left off/i;
-const ABORTED = JSON.stringify({ error: { type: "aborted", message: "Tool execution aborted" } });
 const within = (p, ms, what) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error(`timeout: ${what}`)), ms))]);
 const instance = (agent) => setup({ claudeCode: { historyMode: "v2" }, agent });
 
@@ -116,17 +115,22 @@ test("…also when another model went on from there", async () => {
   });
 });
 
-test("a result that only quotes an interruption is a result", () => pair(async (a, b) => {
-  const w = await waiting(a, "ses_rl12", "x");
-  const quoted = `// V2 sends it as {"error":{"type":"aborted"}}\n${ABORTED}`;
-  const p = await reopened(b, [...w.hist, w.asst, result(w.calls[0].toolCallId, "read", quoted)], "ses_rl12", w.sid);
-  assert.ok(p.text.includes(quoted));
+test("…also in a conversation opened many times before", () => pair(async (a, b) => {
+  const hist = [SYS, user("uno"), asst("hola"), user("haz el trabajo")];
+  const prefixes = Array.from({ length: 8 }, (_, i) => `acp_0${i}_`);
+  const r = run(a.model, main(hist, "ses_rl18", { resumeId: "many", resumeLen: 2, resumeIdPrefixes: prefixes }));
+  await a.agent.next("resumeSession");
+  await a.agent.next("prompt");
+  const w = await step(a, "many", r, "x");
+  const p = await reopened(b, [...hist, w.asst, result(w.calls[0].toolCallId, "read", "código 4417")], "ses_rl18", "many");
+  assert.match(p.text, /<latest_tool_calls>[\s\S]*código 4417/);
 }));
 
-test("a tool the user interrupted has nothing to add", () => pair(async (a, b) => {
+test("a tool that was cancelled, declined or dismissed says so: the session only knows it was interrupted", () => pair(async (a, b) => {
   const w = await waiting(a, "ses_rl5", "x");
-  const p = await reopened(b, [...w.hist, w.asst, result(w.calls[0].toolCallId, "read", ABORTED), user("mejor otra cosa")], "ses_rl5", w.sid);
-  assert.equal(p.text.trim(), "mejor otra cosa");
+  const cancelled = JSON.stringify({ error: { type: "aborted", message: "Interaction cancelled because the location shut down" }, content: [] });
+  const p = await reopened(b, [...w.hist, w.asst, result(w.calls[0].toolCallId, "read", cancelled)], "ses_rl5", w.sid);
+  assert.match(p.text, /<latest_tool_calls>[\s\S]*the location shut down[\s\S]*continue from where you left off/i);
 }));
 
 test("a question answered the next morning: the turn that waited is gone, the answer is not", async () => {

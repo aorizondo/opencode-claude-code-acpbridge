@@ -22,6 +22,12 @@ test("registry: links round-trip with id prefixes; stale entries are pruned on w
   assert.equal(getLink("ses_ext").acpSessionId, "y");
 });
 
+test("registry: of a session opened many times it keeps the latest id prefixes, which come first", () => {
+  const prefixes = Array.from({ length: 9 }, (_, i) => `acp_0${i}_`);
+  setLink("ses_many", "acp-m", 3, "conv", prefixes);
+  assert.deepEqual(getLink("ses_many").idPrefixes, prefixes.slice(0, 8));
+});
+
 test("registry: sysHash is stored with the history proof, and a write without it clears it", () => {
   setLink("ses_sys", "acp-s", 2, "conv", undefined, undefined, { sentHash: "2:abc", sysHash: "h-1" });
   assert.equal(getLink("ses_sys").sysHash, "h-1");

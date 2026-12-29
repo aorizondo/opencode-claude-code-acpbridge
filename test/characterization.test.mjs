@@ -373,6 +373,21 @@ test("BUG #3: after an abort with a pending tool, the new user message reaches t
   } finally { done(); }
 });
 
+test("a result that only quotes an interruption is a result, also with a plugin's note after it", async () => {
+  const { agent, model, done } = setup();
+  try {
+    const hist = [SYS, user("lee el código")];
+    const t1 = await first(agent, model, hist, { session: "ses_quote" });
+    const tool = agent.callTool(t1.sid, "read", { path: "model.ts" });
+    const [c] = callsOf(await t1.r.done);
+    const quoted = '// V2 sends it as {"error":{"type":"aborted","message":"Tool execution interrupted"}}';
+    const r2 = run(model, opts([...hist, asst(call(c.toolCallId, "read")), result(c.toolCallId, "read", quoted), user("<plan>\n1. leer\n</plan>")], { session: "ses_quote" }));
+    assert.match((await tool).content[0].text, /V2 sends it as/, "the turn goes on with it");
+    assert.ok(!agent.log.some((e) => e.type === "cancel"));
+    await reply(agent, t1.sid, r2, "R");
+  } finally { done(); }
+});
+
 test("BUG #6: parallel read-only calls reach OpenCode in ONE step and both resolve", async () => {
   const { agent, model, done } = setup();
   try {

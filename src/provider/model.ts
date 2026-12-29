@@ -1479,8 +1479,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const ctxBlocks = this.contextBlocks(t, options.prompt, ctrl);
     // After the context blocks: the stored `sysHash` says what the transcript now holds.
     this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key), sentEnd(hist));
-    // One the user interrupted has nothing to tell: that is what the transcript says of it already.
-    const lateBlocks = this.waitingBlocks(t, hist, late.filter((id) => !partsOf(hist, id).some((p) => isInterrupted(p.output))));
+    const lateBlocks = this.waitingBlocks(t, hist, late);
     const news = this.blocksFor(tail, t, replayFull ? "replay" : "tail");
     const promptBlocks = [
       ...ctxBlocks,

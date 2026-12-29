@@ -17,12 +17,17 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
   plugin redacts later stays in the session that already read it.
 - **The result of a tool was lost when OpenCode reloaded its plugins while it ran**, when the agent process
   died, or when it took more than two hours (a question answered the next day). Claude got an empty prompt,
-  and called the tool again or gave up. The result now goes with the next prompt.
+  and called the tool again or gave up. The result now goes with the next prompt, or how the tool ended: a
+  reload cancels a pending question, and Claude took it for an interruption of yours.
 - **A conversation could forget everything said since a plugin reload.** The instance of the provider that
   OpenCode had replaced went on waiting for that tool. Two hours later it gave up, and Claude Code took that
   old point for the end of the conversation when it next opened it. It now lets go of the session first.
 - **A request repeated after an API error in the middle of the work** asked Claude the same question again, or
   sent it an empty prompt. It is told to go on.
+- **A tool result that quotes OpenCode's record of an interruption** (`"type":"aborted"`, as in this package's
+  own source) stopped the turn, and was lost, when a plugin's note or a message of yours came with it.
+- **From the ninth time a conversation was opened**, Claude's latest tool calls reached it after a restart as
+  another model's: the registry kept the oldest id prefixes, not the latest.
 
 ## [0.20.1] — 2026-12-29
 

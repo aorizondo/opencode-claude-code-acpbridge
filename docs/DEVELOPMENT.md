@@ -126,8 +126,9 @@ conversation**.
     now (`seenDespiteEdits`), unless there are more user messages before it than there were. From then
     on only the checkpoints that still match (`verifiedCheckpoints`) serve for a revert.
   - Still taken for a revert, or replayed: the first resume of a link written before 0.20.2 (it has no
-    `sentEnd`) if a plugin changed something, a changed first message in a conversation without tool
-    calls, and a note that changed right after a turn was stopped on a tool's result.
+    `sentEnd`) if a plugin changed something; a message of the user's rewritten after the agent's last
+    tool call (so any, in a conversation without them); and a note that changed right after a turn was
+    stopped on a tool's result. With `"shadow"`, also an old text of the agent's that was rewritten.
   - The tail is cleaned of the agent's **own output** (`dropOwnLead`: emitted texts in
     `ownTexts`, ids with its own prefix in `ownPrefixes`).
   - Another model's turns travel as `<other_model_turn>`. A full replay is a bounded
@@ -374,7 +375,8 @@ travels:
   `sessions.json` registry. If the history grew without diverging and the conversation key
   matches, `unstable_resumeSession(acpSessionId)` resumes it and only the unseen part travels. The
   results of its last tool calls, if no live turn was left to take them (`lateCalls`), go first, as
-  `<latest_tool_calls>`.
+  `<latest_tool_calls>`: also that they were declined or cancelled (a reload cancels a pending
+  `question`), as Claude Code's transcript only says "interrupted by the user".
 - **The same request again** (after an error): the user's last messages, or, in the middle of the work,
   "Continue from where you left off." (`againBlocks`).
 - **Profile change** (`cfgKey`): fork of the live session with the new options, no replay.
