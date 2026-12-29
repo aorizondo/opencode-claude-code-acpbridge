@@ -784,6 +784,17 @@ test("2c: OpenCode shows the text of every final error (it reads the response bo
   }
 });
 
+test("2c: a folder that is gone is named alone, whatever else the agent's error carries", async () => {
+  const { streamError } = await import("../dist/provider/model.js");
+  const text = "Invalid params: `cwd` does not exist on the machine running the agent: /work/gone";
+  const withData = (data) => Object.assign(new Error(text), { data });
+  for (const err of [new Error(text), withData({ cwd: "/work/gone" }), withData({ sessionId: "x", cwd: "/work/gone" }), new Error(`${text}\n    at newSession (agent.js:1:2)`)]) {
+    const e = streamError(err);
+    assert.equal(e.statusCode, 400);
+    assert.match(e.message, /not there any more \(\/work\/gone\)\. /);
+  }
+});
+
 test("2c: a limit reported as an ACP error kind is recognised too", async () => {
   const { limitError } = await import("../dist/provider/model.js");
   const err = Object.assign(new Error("Internal error"), { data: { errorKind: "rate_limit" } });

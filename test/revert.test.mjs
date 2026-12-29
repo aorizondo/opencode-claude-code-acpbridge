@@ -2,7 +2,7 @@
 // kept happening instead of smartRevert (see CHANGELOG).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setup, opts, run, sys, user, asst, decisions } from "./helpers.mjs";
@@ -26,10 +26,10 @@ async function reply(agent, sid, r, text) {
   agent.endTurn(sid, { stopReason: "end_turn" });
   return r.done;
 }
-const slug = process.cwd().replace(/[^a-zA-Z0-9]/g, "-");
-function transcriptDir() {
+/** Where Claude Code writes the transcripts of the sessions of `cwd`: by the folder's real path. */
+function transcriptDir(cwd = process.cwd()) {
   const configDir = mkdtempSync(join(tmpdir(), "acp-cfg-"));
-  const dir = join(configDir, "projects", slug);
+  const dir = join(configDir, "projects", realpathSync(cwd).replace(/[^a-zA-Z0-9]/g, "-"));
   mkdirSync(dir, { recursive: true });
   return { configDir, dir };
 }
@@ -86,9 +86,9 @@ test("sharedExtent: a revert shares the whole incoming history, a rewritten turn
 });
 
 /** Two turns on a v2 session whose transcript is written the way Claude Code does. */
-async function twoTurns(agentInfo, session) {
-  const { configDir, dir } = transcriptDir();
-  const s = setup({ agent: { agentInfo }, claudeCode: { configDir, historyMode: "v2" } });
+async function twoTurns(agentInfo, session, cwd) {
+  const { configDir, dir } = transcriptDir(cwd);
+  const s = setup({ agent: { agentInfo }, claudeCode: { configDir, historyMode: "v2" }, cwd });
   const t1 = await first(s.agent, s.model, [SYS, user("uno")], { session });
   await reply(s.agent, t1.sid, t1.r, "R1");
   const file = join(dir, `${t1.sid}.jsonl`);
@@ -121,6 +121,19 @@ test("smartRevert (agent ≥ 0.109): forks by cursor before the reverted prompt,
     await reply(s.agent, fk.sessionId, r3, "R3");
     const d = await decisions("ses_cur");
     assert.ok(d.some((x) => x.decision === "smart-revert" && x.at === 2));
+  } finally { s.done(); }
+});
+
+test("smartRevert in a folder reached through a link: its transcript is the real folder's", async () => {
+  const top = mkdtempSync(join(tmpdir(), "acp-link-"));
+  mkdirSync(join(top, "real"));
+  symlinkSync(join(top, "real"), join(top, "link"));
+  const s = await twoTurns({ name: "claude-agent-acp", version: "0.112.0" }, "ses_link", join(top, "link"));
+  try {
+    const r3 = run(s.model, opts([SYS, user("uno"), asst("R1"), user("tres")], { session: "ses_link" }));
+    const p3 = await s.agent.next("prompt", (e) => /tres/.test(e.text));
+    assert.equal(p3.text.trim(), "tres", "a fork: nothing is replayed");
+    await reply(s.agent, p3.sessionId, r3, "R3");
   } finally { s.done(); }
 });
 

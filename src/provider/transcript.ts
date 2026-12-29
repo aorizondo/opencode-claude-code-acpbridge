@@ -1,11 +1,14 @@
 // Reading Claude Code's session transcripts (`<configDir>/projects/<cwd slug>/<sessionId>.jsonl`):
 // the fork points smartRevert needs. Read-only, tail-first (transcripts reach hundreds of MB
 // and the entries at the end are what a revert is about).
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
+/** Claude Code files a session under its folder's real path, links resolved. */
 export function transcriptPath(configDir: string, cwd: string, sessionId: string): string {
-  return join(configDir, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
+  let dir = cwd;
+  try { dir = realpathSync(cwd); } catch { /* the folder is gone */ }
+  return join(configDir, "projects", dir.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
 }
 
 /** Longest tail read. A single entry can be several hundred KB (a replayed history is one

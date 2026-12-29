@@ -13,6 +13,7 @@ const SYS = sys("You are the build agent.");
 const V2 = { claudeCode: { historyMode: "v2" } };
 const REPLACE = { systemPromptMode: "replace", claudeCode: { historyMode: "v2" } };
 const SUMMARY_REQ = "You MUST summarize the conversation above into a structured summary.";
+const CKPT = "<conversation-checkpoint>\nResumen: hay que leer x.\n</conversation-checkpoint>";
 const within = (p, ms, what) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error(`timeout: ${what}`)), ms))]);
 
 /** What the plugin's hook adds to a call from the registry. */
@@ -28,6 +29,7 @@ const question = (q) => user(`The user is asking a quick side question about the
 /** `/btw <q>` as OpenCode sends it: the history so far, the same tools, the question last. */
 const btw = (hist, q, session, o = {}) => opts([...hist, question(q)], { session, ...o, extra: { ...link(session), requestKind: "generate", ...o.extra } });
 const main = (hist, session, o = {}) => opts(hist, { session, ...o, extra: { ...link(session), requestKind: "primary", ...o.extra } });
+const compaction = (hist, session) => opts([...hist, user(SUMMARY_REQ)], { session, extra: { ...link(session), requestKind: "compaction" } });
 
 async function start(s, hist, session, o) {
   const r = run(s.model, main(hist, session, o));
@@ -46,6 +48,23 @@ const touched = (s, sid, from) => s.agent.log.slice(from)
   .map((e) => (e.type === "ext" ? e.method : e.type));
 /** The agent announces every tool call on the session before it makes it over MCP. */
 const announce = (s, sid, name) => s.agent.toolUpdate(sid, { sessionUpdate: "tool_call", toolCallId: `toolu_${name}`, title: name, status: "pending", _meta: { claudeCode: { toolName: `mcp__host__${name}` } } });
+/** A turn up to its first tool call, which waits for its result (`pending`). `hist`: what OpenCode has once the tool ran. */
+async function toolStep(s, session, output = "CONTENIDO") {
+  const t1 = await start(s, [SYS, user("lee x")], session);
+  await announce(s, t1.sid, "read");
+  const pending = s.agent.callTool(t1.sid, "read", { path: "x" });
+  pending.catch(() => {});
+  const [c] = callsOf(await within(t1.r.done, 2000, "tool step"));
+  const hist = [SYS, user("lee x"), asst(call(c.toolCallId, "read", { path: "x" })), result(c.toolCallId, "read", output)];
+  return { sid: t1.sid, pending, hist };
+}
+/** The compaction `k` answered in a fork; resolves to the prompt the fork got. */
+async function summarizedAside(s, k) {
+  const fork = await within(s.agent.next("forked"), 2000, "fork for the compaction");
+  const p = await s.agent.next("prompt", (e) => e.sessionId === fork.sessionId);
+  assert.equal(textOf(await reply(s, fork.sessionId, k, "RESUMEN")), "RESUMEN");
+  return p;
+}
 const gone = (s, sid) => s.agent.log.some((e) => e.type === "ext" && /^session\/(close|delete)$/.test(e.method) && e.params.sessionId === sid);
 
 // ---------------------------------------------------------------- /btw
@@ -109,21 +128,28 @@ test("/btw while the turn runs: the turn is not cancelled and each answer goes t
 test("/btw in a tool loop does not hand over the results the turn waits for", async () => {
   const s = setup(V2);
   try {
-    const t1 = await start(s, [SYS, user("lee x")], "ses_sc3");
+    const t1 = await start(s, [SYS, user("lee x e y")], "ses_sc3");
+    await announce(s, t1.sid, "read");
     await announce(s, t1.sid, "read");
     const pending = s.agent.callTool(t1.sid, "read", { path: "x" });
-    const [c] = callsOf(await within(t1.r.done, 2000, "tool step"));
-    const hist = [SYS, user("lee x"), asst(call(c.toolCallId, "read", { path: "x" })), result(c.toolCallId, "read", "CONTENIDO")];
-    // The tool finished in OpenCode, and the question gets here before the turn's next step.
-    const b = run(s.model, btw(hist, "¿qué lees?", "ses_sc3"));
+    const pending2 = s.agent.callTool(t1.sid, "read", { path: "y" });
+    const [c, d] = callsOf(await within(t1.r.done, 2000, "tool step"));
+    const step = [SYS, user("lee x e y"), asst(call(c.toolCallId, "read", { path: "x" }), call(d.toolCallId, "read", { path: "y" })), result(c.toolCallId, "read", "CONTENIDO")];
+    // The first tool finished in OpenCode, the second one still runs.
+    const b = run(s.model, btw(step, "¿qué lees?", "ses_sc3"));
     const fork = await s.agent.next("forked");
     const p = await s.agent.next("prompt");
     assert.equal(p.sessionId, fork.sessionId);
-    assert.match(p.text, /¿qué lees\?$/);
+    // The transcript the fork copies has neither call, so they go along; that is all it is told.
+    const [calls, question] = p.text.split("</latest_tool_calls>\n");
+    assert.match(calls, /^<latest_tool_calls>\n[^\n]*still running[^\n]*\n<tool_call name="mcp__host__read">{"path":"x"}<\/tool_call>\n<tool_result name="mcp__host__read">CONTENIDO<\/tool_result>\n<tool_call name="mcp__host__read">{"path":"y"}<\/tool_call>\n$/);
+    assert.match(question, /^The user is asking a quick side question[\s\S]*¿qué lees\?$/);
     assert.equal(textOf(await reply(s, fork.sessionId, b, "x")), "x");
 
+    const hist = [...step, result(d.toolCallId, "read", "OTRO")];
     const r2 = run(s.model, main(hist, "ses_sc3"));
     assert.match(JSON.stringify(await within(pending, 2000, "tool result")), /CONTENIDO/);
+    assert.match(JSON.stringify(await within(pending2, 2000, "tool result")), /OTRO/);
     assert.equal(textOf(await reply(s, t1.sid, r2, "leído")), "leído");
     assert.equal(s.agent.log.filter((e) => e.type === "prompt" && e.sessionId === t1.sid).length, 1);
     assert.equal(s.agent.log.some((e) => e.type === "cancel" && e.sessionId === t1.sid), false);
@@ -308,9 +334,13 @@ test("a side session's transcript is deleted when the agent can; the conversatio
     await s.agent.next("prompt", (e) => e.sessionId === fork.sessionId);
     await reply(s, fork.sessionId, b, "ok");
     await sleep(20);
+    // Answered or cut short by a restart.
+    run(s.model, btw([SYS, user("uno"), asst("R1")], "¿y ahora?", "ses_sc12"));
+    const fork2 = await s.agent.next("forked");
+    await s.agent.next("prompt", (e) => e.sessionId === fork2.sessionId);
     await s.model.restart();
     const deleted = s.agent.log.filter((e) => e.type === "ext" && e.method === "session/delete").map((e) => e.params.sessionId);
-    assert.deepEqual(deleted, [fork.sessionId]);
+    assert.deepEqual(deleted, [fork.sessionId, fork2.sessionId]);
     assert.ok(s.agent.log.some((e) => e.type === "ext" && e.method === "session/close" && e.params.sessionId === t1.sid));
   } finally { s.done(); }
 });
@@ -429,9 +459,24 @@ test("a compaction the user's turn overtakes ends its stream, and does not compa
     const r2 = run(s.model, main([...hist, user("dos")], "ses_sc21"));
     await s.agent.next("prompt", (e) => /dos/.test(e.text));
     const parts = await within(k.done, 2000, "the overtaken compaction");
-    assert.ok(parts.some((p) => p.type === "error"), "OpenCode is told it got no summary");
+    const { error } = parts.find((p) => p.type === "error") ?? {};
+    assert.ok(error, "OpenCode is told it got no summary");
+    assert.notEqual(error.isRetryable, false, "and asks for it again");
     assert.equal(textOf(await reply(s, t1.sid, r2, "R2")), "R2");
     assert.equal(await s.agent.none("prompt", 100), null, "no /compact: OpenCode compacted nothing");
+  } finally { s.done(); }
+});
+
+test("a turn the conversation's next one overtakes ends for good: retried, it would take the session back", async () => {
+  const s = setup(V2);
+  try {
+    const t1 = await start(s, [SYS, user("uno")], "ses_sc37");
+    const r2 = run(s.model, main([SYS, user("uno"), user("dos")], "ses_sc37"));
+    const { error } = (await within(t1.r.done, 2000, "the overtaken turn")).find((p) => p.type === "error") ?? {};
+    assert.equal(error?.isRetryable, false);
+    assert.equal(error.responseHeaders["x-should-retry"], "false");
+    await s.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(textOf(await reply(s, t1.sid, r2, "R2")), "R2");
   } finally { s.done(); }
 });
 
@@ -450,24 +495,107 @@ test("a compaction the live session answers also covers the turns another model 
   } finally { s.done(); }
 });
 
-test("a second compaction, after one the turn answered and OpenCode refused, covers what the user said since", async () => {
+test("a compaction between two steps is answered next to the turn, which still gets its tool's result", async () => {
   const s = setup(V2);
   try {
-    const compaction = (hist) => run(s.model, opts([...hist, user(SUMMARY_REQ)], { session: "ses_sc32", extra: { ...link("ses_sc32"), requestKind: "compaction" } }));
-    const t1 = await start(s, [SYS, user("lee x")], "ses_sc32");
-    await announce(s, t1.sid, "read");
-    const pending = s.agent.callTool(t1.sid, "read", { path: "x" });
-    const [c] = callsOf(await within(t1.r.done, 2000, "tool step"));
-    // OpenCode compacts between two steps: the instruction goes into the running turn with the result.
-    const hist = [SYS, user("lee x"), asst(call(c.toolCallId, "read", { path: "x" })), result(c.toolCallId, "read", "CONTENIDO")];
-    const c1 = compaction(hist);
-    await within(pending, 2000, "tool result");
-    assert.equal((await s.agent.next("prompt")).text, SUMMARY_REQ);
-    await reply(s, t1.sid, c1, "un resumen que no sirve");
-    const c2 = compaction([...hist, user("ahora y")]);
+    const t = await toolStep(s, "ses_sc32");
+    const at = s.agent.log.length;
+    // OpenCode compacts before the turn's next step, with the finished tool in the history.
+    const p = await summarizedAside(s, run(s.model, compaction(t.hist, "ses_sc32")));
+    assert.match(p.text, /read[\s\S]*CONTENIDO[\s\S]*MUST summarize/, "the result the transcript lacks goes along");
+    assert.doesNotMatch(p.text, /lee x|[Aa]nother model/);
+    // OpenCode refused that summary and asks again; the user has written meanwhile.
+    const p2 = await summarizedAside(s, run(s.model, compaction([...t.hist, user("ahora y")], "ses_sc32")));
+    assert.match(p2.text, /CONTENIDO[\s\S]*ahora y[\s\S]*MUST summarize/);
+    await sleep(20);
+    assert.deepEqual(touched(s, t.sid, at), [], "the waiting turn never noticed");
+    // It gave up on compacting: the turn goes on where it was.
+    const r2 = run(s.model, main(t.hist, "ses_sc32"));
+    assert.match(JSON.stringify(await within(t.pending, 2000, "tool result")), /CONTENIDO/);
+    assert.equal(textOf(await reply(s, t.sid, r2, "leído")), "leído");
+  } finally { s.done(); }
+});
+
+test("OpenCode's checkpoint opens a new session when the conversation's was left whole", async () => {
+  const s = setup(V2);
+  try {
+    const t = await toolStep(s, "ses_sc33");
+    await summarizedAside(s, run(s.model, compaction(t.hist, "ses_sc33")));
+    // The turn's next step: the checkpoint alone, which says what the tool returned.
+    const r2 = run(s.model, main([SYS, user(CKPT)], "ses_sc33"));
+    const ns = await within(s.agent.next("newSession"), 2000, "a session of its own for the checkpoint");
     const p = await s.agent.next("prompt");
-    assert.match(p.text, /ahora y[\s\S]*MUST summarize/);
-    await reply(s, p.sessionId, c2, "RESUMEN");
+    assert.equal(p.sessionId, ns.sessionId);
+    assert.match(p.text, /conversation-checkpoint[\s\S]*Resumen/);
+    assert.doesNotMatch(p.text, /another model|conversation_history/);
+    assert.ok(gone(s, t.sid), "kept, it would have OpenCode compact again at every step");
+    assert.equal(textOf(await reply(s, ns.sessionId, r2, "sigo")), "sigo");
+    assert.equal(getLink("ses_sc33").acpSessionId, ns.sessionId);
+    const r3 = run(s.model, main([SYS, user(CKPT), asst("sigo"), user("dos")], "ses_sc33"));
+    const p3 = await s.agent.next("prompt");
+    assert.equal(p3.sessionId, ns.sessionId);
+    assert.equal(p3.text, "dos");
+    await reply(s, ns.sessionId, r3, "R3");
+  } finally { s.done(); }
+});
+
+test("…and does not wait for a /compact the session started on its own", async () => {
+  const s = setup({ claudeCode: { historyMode: "v2", autoCompactPct: 50 } });
+  try {
+    const t = await toolStep(s, "ses_sc34");
+    const r2 = run(s.model, main(t.hist, "ses_sc34"));
+    await within(t.pending, 2000, "tool result");
+    await summarizedAside(s, run(s.model, compaction(t.hist, "ses_sc34"))); // in the background of the turn
+    await s.agent.usage(t.sid, 600, 1000);
+    await reply(s, t.sid, r2, "leído");
+    await s.agent.next("prompt", (e) => e.text === "/compact"); // still running when the user writes
+    const r3 = run(s.model, main([SYS, user(CKPT), user("dos")], "ses_sc34"));
+    const ns = await within(s.agent.next("newSession"), 2000, "a new session at once");
+    const p = await s.agent.next("prompt");
+    assert.equal(p.sessionId, ns.sessionId);
+    assert.match(p.text, /Resumen[\s\S]*dos$/);
+    await reply(s, ns.sessionId, r3, "R3");
+  } finally { s.done(); }
+});
+
+test("…and when the /compact that follows OpenCode's compaction fails or takes too long", async () => {
+  for (const how of ["fails", "takes too long"]) {
+    const session = `ses_sc35_${how.length}`;
+    const s = setup({ claudeCode: { historyMode: "v2", compactWaitMs: 150 } });
+    try {
+      const t1 = await start(s, [SYS, user("uno")], session);
+      await reply(s, t1.sid, t1.r, "R1");
+      const k = run(s.model, compaction([SYS, user("uno"), asst("R1")], session));
+      const pk = await s.agent.next("prompt");
+      assert.equal(pk.sessionId, t1.sid, "idle: the live session answers");
+      await reply(s, t1.sid, k, "RESUMEN");
+      await s.agent.next("prompt", (e) => e.text === "/compact");
+      if (how === "fails") { s.agent.failTurn(t1.sid, "Error during compaction"); await sleep(30); }
+      const r2 = run(s.model, main([SYS, user(CKPT), user("dos")], session));
+      const ns = await within(s.agent.next("newSession"), 2000, `a new session when it ${how}`);
+      const p = await s.agent.next("prompt");
+      assert.equal(p.sessionId, ns.sessionId);
+      assert.match(p.text, /Resumen[\s\S]*dos$/);
+      await reply(s, ns.sessionId, r2, "R2");
+    } finally { s.done(); }
+  }
+});
+
+test("another model's checkpoint reaches a session that had compacted itself before", async () => {
+  const s = setup({ claudeCode: { historyMode: "v2", autoCompactPct: 50 } });
+  try {
+    const t1 = await start(s, [SYS, user("uno")], "ses_sc36");
+    await s.agent.usage(t1.sid, 600, 1000);
+    await reply(s, t1.sid, t1.r, "R1");
+    await s.agent.next("prompt", (e) => e.text === "/compact");
+    s.agent.endTurn(t1.sid);
+    await sleep(20);
+    // The user went on with another model, whose session OpenCode compacted, and comes back.
+    const r2 = run(s.model, main([SYS, user(CKPT), user("dos")], "ses_sc36"));
+    const p = await s.agent.next("prompt");
+    assert.equal(p.sessionId, t1.sid);
+    assert.match(p.text, /Resumen[\s\S]*dos$/, "the session knows nothing of what the summary tells");
+    await reply(s, t1.sid, r2, "R2");
   } finally { s.done(); }
 });
 

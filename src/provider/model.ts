@@ -327,6 +327,11 @@ interface TurnState {
   /** The session compacted itself in step with OpenCode: the next history, which starts
    *  at OpenCode's checkpoint, is adopted instead of starting over. */
   adoptCheckpoint: boolean;
+  /** OpenCode's latest compaction left this session as big as it was (summarized in a fork, or the
+   *  native `/compact` that follows didn't work): its checkpoint opens a new one. */
+  uncompacted?: boolean;
+  /** The call being answered is OpenCode's compaction, not a turn (see `supersede`). */
+  summarizing?: boolean;
   /** Run once the current prompt finishes (after its `finish`). */
   afterTurn: (() => void) | null;
   /** Calls that arrived while no stream was attached (parallel subagents, a permission
@@ -780,7 +785,8 @@ export function restartError(): APICallError {
 /** The agent refused to open the session in its folder: it was deleted (a removed worktree) while
  *  OpenCode had it open, and trying again doesn't bring it back. */
 function folderError(err: unknown): APICallError | undefined {
-  const folder = errorText(err).match(/`cwd` (?:does not exist|is not a directory)[^:]*: (.+?)(?: \{"cwd":.*)?$/)?.[1];
+  // Up to the end of its line or the error's data (`errorText` puts it after the message).
+  const folder = errorText(err).match(/`cwd` (?:does not exist|is not a directory)[^:]*: (.+?)(?= \{"|\n|$)/)?.[1];
   if (!folder) return undefined;
   return finalError(400, `Claude Code: this session's folder is not there any more (${folder}). Create it again or move the session to another folder, then send your message again.`, err);
 }
@@ -912,8 +918,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       dbg(`${ocSession}: tool results for a turn stopped by /restart-acp — failing the continuation`);
       throw restartError();
     }
-    // A side question may hold results the running turn waits for: they are not its to deliver.
-    const continuation = po.requestKind === "generate" ? null : this.detectContinuation(options.prompt, options);
+    // A side call may hold results the running turn waits for: they are not its to deliver.
+    const continuation = step ? this.detectContinuation(options.prompt, options) : null;
     const ref: TurnRef = { t: continuation?.t ?? null };
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => void this.onStart(controller, options, continuation, ref),
@@ -1116,22 +1122,26 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let droppedClose: Promise<unknown> | undefined;
     // The connection this setup started on: a restart or a dead agent in between ends it.
     const epoch = this.epoch;
-    if (t && t.convKey !== convKey) {
-      if (checkpoint && mode !== "legacy") {
-        this.decide(options, { decision: mode === "v2" ? "checkpoint-keep" : "shadow-checkpoint", session: t.sessionId, adopt: t.adoptCheckpoint });
-      }
+    const newCheckpoint = checkpoint && mode === "v2" && t?.convKey !== convKey;
+    if (t && t.convKey !== convKey && !newCheckpoint) {
       // key reused for another conversation (or compacted, outside v2)
-      if (!(checkpoint && mode === "v2")) { droppedId = t.sessionId; droppedClose = this.endTurn(t); t = undefined; }
+      if (checkpoint && mode !== "legacy") this.decide(options, { decision: "shadow-checkpoint", session: t.sessionId, adopt: t.adoptCheckpoint });
+      droppedId = t.sessionId;
+      droppedClose = this.endTurn(t);
+      t = undefined;
     }
 
     // (2) Reuse the live session whenever we can — this is what keeps the cache warm.
     if (t) {
       let drop: string | null = null;
-      if (t.compacting) {
+      if (t.compacting && !(newCheckpoint && t.uncompacted)) {
         await this.awaitCompaction(t, controller, ref);
         if (ref.cancelled) return;
       }
-      if (t.systemKey !== systemKey) drop = "system prompt changed";
+      // Kept, a session OpenCode compacted without would stay as big as it was, and have OpenCode
+      // compact again at every step.
+      if (newCheckpoint && t.uncompacted) drop = "OpenCode compacted the conversation, not this session";
+      else if (t.systemKey !== systemKey) drop = "system prompt changed";
       else if (t.cfgKey !== cfgKey) {
         // Another agent profile (native tools, allowed tools, setting sources…): those are
         // fixed at creation. Fork the live session with the new profile — same context,
@@ -1170,13 +1180,15 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         // compacted itself in step (adopt — only what follows the checkpoint is new), or
         // another model ran meanwhile (its summary is what the agent hasn't seen).
         let lead: any[] = [];
-        if (cls.kind !== "append" && checkpoint && mode === "v2" && t.convKey !== convKey) {
+        if (cls.kind !== "append" && newCheckpoint) {
           const adopt = t.adoptCheckpoint && hist.length > 1;
+          this.decide(options, { decision: "checkpoint-keep", session: t.sessionId, adopt });
           cls = { kind: "append", fromIndex: adopt ? 1 : 0 };
           if (!adopt) lead = [{ type: "text", text: CHECKPOINT_NOTE }];
           t.convKey = convKey;
-          t.adoptCheckpoint = false;
         }
+        // Good for the very next history only: a later checkpoint tells what this session didn't see.
+        t.adoptCheckpoint = false;
         // smartRevert: the user rewound to a message that opened a turn of this session →
         // fork the session at Claude's state right before it. Nothing is replayed and the
         // shared prefix stays cached; anything unexpected falls back to a new session.
@@ -1215,6 +1227,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           live.pending = [];
           live.doneResp = null;
           live.doneErr = null;
+          live.summarizing = false;
           live.reopen = this.reopener(live, ctrl, tools, options.prompt, cfgKey);
           live.controller = controller;
           live.lastActive = Date.now();
@@ -1496,6 +1509,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const convKey = hashText(firstUserText(options.prompt));
     const conv: string = po.ocSession ?? convKey;
     const live = this.sessions.get(conv);
+    if (live && po.requestKind === "compaction") live.uncompacted = true;
     // Without the conversation's tools a request is complete in itself: a title, or a compaction
     // OpenCode already reduced to text.
     const source = po.requestKind === "generate" || tools.length ? this.sideSource(live, po, hist, convKey) : undefined;
@@ -1560,7 +1574,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       // In `default` mode whatever would change something asks first, and is refused.
       await this.applySessionConfig(t, { ...ctrl, mode: "default" });
       const blocks = forked
-        ? this.unseenBlocks(t, hist, source!.from)
+        ? [...this.waitingBlocks(t, hist, source!.waiting), ...this.unseenBlocks(t, hist, source!.from)]
         : [...this.contextBlocks(t, options.prompt, ctrl), ...this.blocksFor(hist, t, "replay")];
       this.decide(options, {
         decision: "side", request: po.requestKind ?? "no tools", session: t.sessionId,
@@ -1575,10 +1589,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** What a side call can fork: the live session, else the registered one. `from`: where what it
-   *  hasn't seen starts in `hist`. Undefined when neither holds this conversation. */
+   *  hasn't seen starts in `hist`; `waiting`: its calls still to be answered. Undefined when neither
+   *  holds this conversation. */
   private sideSource(
     live: TurnState | undefined, po: Record<string, any>, hist: any[], convKey: string,
-  ): { id: string; cwd: string; from: number; prefixes: string[] } | undefined {
+  ): { id: string; cwd: string; from: number; waiting: string[]; prefixes: string[] } | undefined {
     if (live) {
       let from = knownExtent(live.sentAnchors, hist);
       if (live.inflight && live.genEvents === 0) {
@@ -1589,13 +1604,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         while (sent > 0 && hist[sent - 1].role === "user") sent--;
         from = Math.min(from, sent);
       }
-      return from > 0 ? { id: live.sessionId, cwd: live.cwd, from, prefixes: live.ownPrefixes } : undefined;
+      return from > 0 ? { id: live.sessionId, cwd: live.cwd, from, waiting: [...live.pendingTools], prefixes: live.ownPrefixes } : undefined;
     }
     if (!po.resumeId || (po.resumeConvKey && po.resumeConvKey !== convKey)) return undefined;
     return {
       id: String(po.resumeId),
       cwd: typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd(),
       from: typeof po.resumeLen === "number" ? po.resumeLen : 0,
+      waiting: [],
       prefixes: Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [],
     };
   }
@@ -1822,10 +1838,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  SDK has no method for it; the agent implements `session/close`. `forGood`: with its
    *  transcript, for a session nobody will resume — a fork is a full copy of the conversation's,
    *  and one per side call would fill the disk and `claude --resume`. */
-  private closeAcpSession(sessionId: string, forGood = false): Promise<void> {
+  private closeAcpSession(sessionId: string, forGood = false, conn = this.connection): Promise<void> {
     const method = forGood && this.sessionDelete ? "session/delete" : "session/close";
     try {
-      return Promise.resolve(this.connection?.extMethod?.(method, { sessionId })).then(() => {}, () => { /* older agent */ });
+      return Promise.resolve(conn?.extMethod?.(method, { sessionId })).then(() => {}, () => { /* older agent */ });
     } catch {
       return Promise.resolve();
     }
@@ -1849,8 +1865,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.pending = [];
     t.doneResp = null;
     t.lastActive = Date.now();
+    t.summarizing = true;
     this.decide(options, { decision: "compaction-live", session: t.sessionId, mode });
-    t.afterTurn = mode === "v2" ? () => this.nativeCompact(t) : null;
+    t.afterTurn = mode === "v2" ? () => this.nativeCompact(t, true) : null;
     if (this.cancelledBeforePrompt(ref, t)) return true;
     const hist = historyOf(options.prompt);
     this.sendPrompt(t, this.unseenBlocks(t, hist, knownExtent(t.sentAnchors, hist)));
@@ -1875,8 +1892,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.nativeCompact(t);
   }
 
-  /** Native `/compact` of the live session, output hidden. */
-  private nativeCompact(t: TurnState) {
+  /** Native `/compact` of the live session, output hidden. `inStep`: OpenCode has just compacted
+   *  the conversation too, so its checkpoint tells the session nothing new. */
+  private nativeCompact(t: TurnState, inStep = false) {
     t.hidden = true;
     const gen = ++t.gen;
     const done = this.conn
@@ -1884,14 +1902,21 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       .then(
         (resp: any) => {
           // Cancelled (a turn could not wait any longer): nothing was compacted.
-          if (resp?.stopReason === "cancelled") { dbg(`native /compact of ${t.sessionId} cancelled`); return; }
+          if (resp?.stopReason === "cancelled") {
+            dbg(`native /compact of ${t.sessionId} cancelled`);
+            if (inStep) t.uncompacted = true;
+            return;
+          }
           // The agent's own compaction: the summary replaces what it held of the instructions.
           this.forgetSystem(t);
+          if (!inStep) return;
+          t.uncompacted = false;
           if (gen === t.gen) t.adoptCheckpoint = true;
         },
         (e: any) => {
           note(`native /compact of ${t.sessionId} failed (${errorText(e)}) — the session is re-opened on the next turn`);
           t.resync = true;
+          if (inStep) t.uncompacted = true;
         },
       )
       .finally(() => {
@@ -2166,12 +2191,15 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   }
 
   /** The user's turn takes over a session that is still answering another call, whose stream ends
-   *  here with an error OpenCode retries (a cut answer would pass for a whole one). */
+   *  here with an error (a cut answer would pass for a whole one). OpenCode retries a compaction's,
+   *  not a turn's: sent again, it would take the session back from the newer one. */
   private supersede(t: TurnState) {
     const controller = t.controller;
+    const why = "Claude Code: the conversation's next turn arrived before this request was answered.";
+    const error = t.summarizing ? new Error(why) : finalError(409, why);
     this.abortTurn(t, "superseded by a new user turn");
     try {
-      controller?.enqueue({ type: "error", error: new Error("Claude Code: the conversation's next turn arrived before this request was answered.") });
+      controller?.enqueue({ type: "error", error });
       controller?.close();
     } catch { /* already closed */ }
   }
@@ -3218,7 +3246,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const closing: Promise<unknown>[] = [];
     for (const t of live) {
       this.endTurn(t);
-      if (conn && t.sessionId) closing.push(Promise.resolve(conn.extMethod?.("session/close", { sessionId: t.sessionId })).catch(() => {}));
+      if (conn && t.sessionId) closing.push(this.closeAcpSession(t.sessionId, t.oneShot, conn));
     }
     if (closing.length) await settleWithin(Promise.allSettled(closing), CLOSE_WAIT_MS);
     // Anything still waiting on the old connection (a turn being set up) fails now, as a restart.
@@ -3325,6 +3353,23 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private unseenBlocks(t: TurnState, hist: any[], from: number): any[] {
     const blocks = this.blocksFor(this.dropOwnLead(t, hist.slice(Math.min(from, hist.length - 1))), t);
     return blocks.length ? blocks : [{ type: "text", text: "" }];
+  }
+
+  /** The calls in `hist` that the source of a fork still waited for, and what they returned in
+   *  OpenCode meanwhile: the transcript the fork copies has neither. */
+  private waitingBlocks(t: TurnState, hist: any[], waiting: string[]): any[] {
+    const notOwn = { ...t, ownPrefixes: [] };
+    // Each call next to its result: they may be several to the same tool.
+    const inner = waiting.flatMap((id) => hist.flatMap((m) => {
+      const content = Array.isArray(m.content) ? m.content.filter((p: any) => p?.toolCallId === id) : [];
+      return content.length ? this.renderMessage({ ...m, content }, notOwn) : [];
+    }));
+    if (!inner.length) return [];
+    return [
+      { type: "text", text: "<latest_tool_calls>\n(You made these calls right before this message. One without a result is still running.)" },
+      ...inner,
+      { type: "text", text: "</latest_tool_calls>" },
+    ];
   }
 
   private replayBlocks(msgs: any[], t: TurnState | null, contextOnly = false): any[] {
