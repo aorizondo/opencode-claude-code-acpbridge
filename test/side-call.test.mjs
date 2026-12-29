@@ -326,7 +326,7 @@ test("/btw with no live session tells the fork what another model did, also afte
   s1.done();
   const s = setup(V2); // OpenCode restarted
   try {
-    const now = [...hist.filter((m) => !/apunta/.test(JSON.stringify(m))), asst("leído"), user("borra el índice"), asst("borrado")];
+    const now = [...hist.filter((m) => !/"uno"|R0|apunta/.test(JSON.stringify(m))), asst("leído"), user("borra el índice"), asst("borrado")];
     const b = run(s.model, btw(now, "¿qué se borró?", "ses_sc43"));
     const fork = await s.agent.next("forked");
     assert.equal(fork.from, t1.sid);
@@ -566,6 +566,24 @@ test("OpenCode's checkpoint opens a new session when the conversation's was left
   } finally { s.done(); }
 });
 
+test("…also when the checkpoint leaves the last tool call in the history", async () => {
+  const s = setup(V2);
+  try {
+    const t = await toolStep(s, "ses_sc45");
+    const r1 = run(s.model, main(t.hist, "ses_sc45"));
+    await t.pending;
+    await summarizedAside(s, run(s.model, compaction(t.hist, "ses_sc45"))); // in the background of the turn
+    await reply(s, t.sid, r1, "leído");
+    const r2 = run(s.model, main([SYS, user(CKPT), ...t.hist.slice(2), asst("leído"), user("dos")], "ses_sc45"));
+    const ns = await within(s.agent.next("newSession"), 2000, "a session of its own for the checkpoint");
+    const p = await s.agent.next("prompt", (e) => /dos$/.test(e.text));
+    assert.equal(p.sessionId, ns.sessionId);
+    assert.match(p.text, /conversation-checkpoint[\s\S]*Resumen/);
+    await reply(s, ns.sessionId, r2, "sigo");
+    assert.equal(s.agent.log.some((e) => e.type === "resumeSession"), false, "nor is the whole session taken back from the registry");
+  } finally { s.done(); }
+});
+
 test("…and does not wait for a /compact the session started on its own", async () => {
   const s = setup({ claudeCode: { historyMode: "v2", autoCompactPct: 50 } });
   try {
@@ -655,7 +673,7 @@ test("the messages OpenCode keeps out of the summary reach the session that wrot
   } finally { s.done(); }
 });
 
-test("a checkpoint that leaves the last tool call in the history still reaches the session", async () => {
+test("a checkpoint that leaves the agent's last tool call in the history tells its session nothing new", async () => {
   const s = setup(V2);
   try {
     const t = await toolStep(s, "ses_sc44");
@@ -664,7 +682,8 @@ test("a checkpoint that leaves the last tool call in the history still reaches t
     await reply(s, t.sid, r1, "leído");
     const r2 = run(s.model, main([SYS, user(CKPT), ...t.hist.slice(2), asst("leído"), user("dos")], "ses_sc44"));
     const p = await s.agent.next("prompt", (e) => /dos$/.test(e.text));
-    assert.match(p.text, /conversation-checkpoint[\s\S]*Resumen[\s\S]*dos$/);
+    assert.equal(p.sessionId, t.sid);
+    assert.equal(p.text, "dos", "it holds all that the checkpoint sums up");
     await reply(s, p.sessionId, r2, "R2");
   } finally { s.done(); }
 });

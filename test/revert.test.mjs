@@ -363,6 +363,8 @@ const OLD = [user("uno"), asst("R0"), user("la clave es hunter2"), asst("vale"),
 const EDITS = {
   rewritten: (hist) => hist.map((m) => (/hunter2/.test(JSON.stringify(m)) ? user("la clave es [SECRET:clave]") : m)),
   hidden: (hist) => hist.filter((m) => !/hunter2|vale/.test(JSON.stringify(m))),
+  "that opened the conversation, rewritten": (hist) => [user("[SECRET:nombre]"), ...hist.slice(1)],
+  "that opened the conversation, hidden": (hist) => hist.slice(2),
 };
 
 for (const [edit, change] of Object.entries(EDITS)) {
@@ -399,6 +401,93 @@ for (const [edit, change] of Object.entries(EDITS)) {
     } finally { n.done(); }
   });
 }
+
+test("after a plugin changed the message that opened the conversation, undoing still forks the session", async () => {
+  const ses = "ses_opening_undo";
+  const { configDir, dir } = transcriptDir();
+  const s = setup({ claudeCode: { historyMode: "v2", configDir }, agent: { agentInfo: { name: "claude-agent-acp", version: "0.112.0" } } });
+  try {
+    const { sid, hist } = await toolTurn(s, ses, OLD, []);
+    const file = join(dir, `${sid}.jsonl`);
+    let known = EDITS["that opened the conversation, rewritten"](hist);
+    for (const text of ["tres", "cuatro"]) {
+      appendFileSync(file, line({ type: "assistant", uuid: `before-${text}` }));
+      const r = run(s.model, opts([SYS, ...known, user(text)], { session: ses }));
+      await s.agent.next("prompt", (e) => e.sessionId === sid && e.text.trim() === text);
+      appendFileSync(file, line({ type: "user", uuid: `u-${text}`, message: { role: "user", content: [{ type: "text", text }] } }));
+      await reply(s.agent, sid, r, `R-${text}`);
+      known = [...known, user(text), asst(`R-${text}`)];
+    }
+    const r = run(s.model, opts([SYS, ...known.slice(0, -2), user("otra")], { session: ses }));
+    const p = await s.agent.next("prompt", (e) => /otra/.test(e.text));
+    assert.equal(p.text.trim(), "otra", "nothing is sent again");
+    assert.deepEqual(opened(s.agent), ["newSession", "forkSession"]);
+    await reply(s.agent, p.sessionId, r, "R5");
+  } finally { s.done(); }
+});
+
+test("the checkpoint of a compaction, rewritten by a plugin, is no other compaction", async () => {
+  const ses = "ses_ckpt_rewritten";
+  const ckpt = (secret) => user(`<conversation-checkpoint>\n<summary>\nLa clave es ${secret}.\n</summary>\n</conversation-checkpoint>`);
+  const s = setup({ claudeCode: { historyMode: "v2" } });
+  const { sid, hist } = await toolTurn(s, ses, [ckpt("hunter2"), user("uno")], []);
+  const next = [SYS, ckpt("[SECRET:clave]"), ...hist.slice(1), user("dos")];
+  const extra = fromLink(ses);
+  const r2 = run(s.model, opts(next, { session: ses }));
+  const p2 = await s.agent.next("prompt", (e) => /dos/.test(e.text));
+  assert.equal(p2.sessionId, sid);
+  assert.equal(p2.text.trim(), "dos", "only what is new");
+  await reply(s.agent, sid, r2, "R2");
+  assert.deepEqual(opened(s.agent), ["newSession"]);
+  s.done();
+  const n = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const r = run(n.model, opts(next, { session: ses, extra }));
+    const p = await n.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(p.sessionId, sid);
+    assert.doesNotMatch(p.text, /clave|uno|make|hecho/, "only what is new");
+    await reply(n.agent, sid, r, "R2");
+    assert.deepEqual(opened(n.agent), ["resumeSession"]);
+  } finally { n.done(); }
+});
+
+test("the same request again, after a failure, sends the last messages again and nothing else", async () => {
+  const ses = "ses_same_again";
+  const again = [SYS, user("uno"), asst("R1"), user("dos"), note(1)];
+  const s = setup({ claudeCode: { historyMode: "v2" } });
+  const t1 = await first(s.agent, s.model, [SYS, user("uno")], { session: ses });
+  await reply(s.agent, t1.sid, t1.r, "R1");
+  const failed = run(s.model, opts(again, { session: ses }));
+  await s.agent.next("prompt", (e) => /dos/.test(e.text));
+  s.agent.failTurn(t1.sid, "API Error: Can't reach the API server");
+  await failed.done.catch(() => {});
+  const extra = fromLink(ses);
+  const r2 = run(s.model, opts(again, { session: ses }));
+  const p2 = await s.agent.next("prompt", (e) => /plan v1/.test(e.text));
+  assert.match(p2.text, /dos[\s\S]*plan v1/, "what the user asked, not only the plugin's note");
+  assert.doesNotMatch(p2.text, /uno|R1/);
+  await reply(s.agent, p2.sessionId, r2, "R2");
+  s.done();
+  const n = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const r = run(n.model, opts(again, { session: ses, extra }));
+    const p = await n.agent.next("prompt", (e) => /plan v1/.test(e.text));
+    assert.equal(p.sessionId, t1.sid);
+    assert.match(p.text, /dos[\s\S]*plan v1/);
+    assert.doesNotMatch(p.text, /uno|R1/, "the registered session has the rest");
+    await reply(n.agent, p.sessionId, r, "R2");
+    assert.deepEqual(opened(n.agent), ["resumeSession"]);
+  } finally { n.done(); }
+  // An old registry entry says how long the history was, not what it held: this may be another message.
+  const o = setup({ claudeCode: { historyMode: "v2" } });
+  try {
+    const { resumeSentHash, resumeSentEnd, ...unproven } = extra;
+    const r = run(o.model, opts(again, { session: ses, extra: unproven }));
+    const p = await o.agent.next("prompt", (e) => /plan v1/.test(e.text));
+    await reply(o.agent, p.sessionId, r, "R2");
+    assert.deepEqual(opened(o.agent), ["newSession"]);
+  } finally { o.done(); }
+});
 
 test("a turn stopped before the agent said anything is no revert: the plugin's note is further down now", async () => {
   const ses = "ses_note_stopped";
@@ -493,7 +582,8 @@ test("seenDespiteEdits: what proves that nothing was undone", () => {
   // a message further down than it was: a note after a tool's result, never what the agent was asked last
   assert.equal(seen([a, ...X, note(1)], [a, ...X, c, note(1)]), 3);
   assert.equal(seen([a, asst("1"), b], [a, asst("1"), c, b]), undefined);
-  // it is not, or something new came in before it
+  // it is not (undone with its turn), or something new came in before it
+  assert.equal(seen([a, ...X, asst("1")], [z]), undefined);
   assert.equal(seen([a, ...X, asst("1"), b, ...Y], [a, ...X, asst("1"), c]), undefined);
   assert.equal(seen([a, ...X], [a, z, ...X, c]), undefined);
   // what came after it is compared

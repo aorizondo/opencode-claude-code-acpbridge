@@ -1121,10 +1121,17 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let droppedClose: Promise<unknown> | undefined;
     // The connection this setup started on: a restart or a dead agent in between ends it.
     const epoch = this.epoch;
-    const newCheckpoint = checkpoint && mode === "v2" && t?.convKey !== convKey;
-    if (t && t.convKey !== convKey && !newCheckpoint) {
+    // The history opens with another message: OpenCode compacted it, or the id is another conversation's
+    // now — unless the agent's last tool call is still there: then a plugin changed that message.
+    const reopened = !!t && t.convKey !== convKey;
+    const edited = reopened && mode !== "legacy" && !(checkpoint && t!.uncompacted) && seenDespiteEdits(t!.sentEnd, hist) !== undefined;
+    const newCheckpoint = checkpoint && mode === "v2" && reopened && !edited;
+    let outgrown = false;
+    if (t && edited) t.convKey = convKey;
+    else if (t && reopened && !newCheckpoint) {
       // key reused for another conversation (or compacted, outside v2)
       if (checkpoint && mode !== "legacy") this.decide(options, { decision: "shadow-checkpoint", session: t.sessionId });
+      else this.decide(options, { decision: "drop", session: t.sessionId, reason: "another conversation under the same id", sent: t.sentKeys.length, keys: keys.length });
       droppedId = t.sessionId;
       droppedClose = this.endTurn(t);
       t = undefined;
@@ -1139,7 +1146,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       }
       // Kept, a session OpenCode compacted without would stay as big as it was, and have OpenCode
       // compact again at every step.
-      if (newCheckpoint && t.uncompacted) drop = "OpenCode compacted the conversation, not this session";
+      if (newCheckpoint && t.uncompacted) {
+        drop = "OpenCode compacted the conversation, not this session";
+        outgrown = true;
+      }
       else if (t.systemKey !== systemKey) drop = "system prompt changed";
       else if (t.cfgKey !== cfgKey) {
         // Another agent profile (native tools, allowed tools, setting sources…): those are
@@ -1240,7 +1250,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           const blocks = [
             ...this.contextBlocks(live, options.prompt, ctrl),
             ...lead,
-            ...(tail.length ? this.blocksFor(tail, live) : rawTail.length ? [] : this.lastUserBlocks(options.prompt)),
+            ...(tail.length ? this.blocksFor(tail, live) : rawTail.length ? [] : this.lastUserBlocks(hist)),
             ...this.cwdNote(live, po),
           ];
           this.decide(options, {
@@ -1298,9 +1308,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // The registry's `sysHash` of a plain resume (not a fork: a fork is cut at a checkpoint, and
     // the stored hash describes the latest state): the operator's instructions it holds.
     let seedSysHash: string | undefined;
+    // The registry proves what the agent session holds: a history without it was rewound, and
+    // resuming would bring the undone turns back.
+    const held = resumeId ? this.registeredExtent(po, hist) : undefined;
     // A registry entry for a DIFFERENT conversation (first message changed: compaction,
     // or a reused id) must not be resumed — the agent would carry the wrong context.
-    const sameConv = !po.resumeConvKey || po.resumeConvKey === convKey;
+    const sameConv = !po.resumeConvKey || po.resumeConvKey === convKey || (!!held?.edited && !outgrown);
     if (!sameConv) dbg(`resumeConvKey mismatch (registry=${po.resumeConvKey} current=${convKey}) — not resuming`);
     // Claude Code works in the OpenCode session's directory. A registered session is
     // resumed where it was created: its transcript lives under that directory's slug, and
@@ -1308,12 +1321,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let cwd = this.sessionCwd(po);
     if (resumeId && sameConv && (resumeLen > 0 || po.resumeImported === true)) {
       const resumeCwd = typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd();
-      // The registry proves what the agent session holds (`sentHash`): a history that no
-      // longer starts with it was rewound, and resuming would bring the undone turns back.
-      const held = this.registeredExtent(po, hist);
       const rewound = !held;
       if (held) resumeLen = held.len;
-      if (!rewound && hist.length > resumeLen) {
+      // As long as what the session holds: the same request again. Without a proof, maybe a revert.
+      if (held && (hist.length > resumeLen || typeof po.resumeSentHash === "string")) {
         try {
           // Re-apply the clean-brain options and the system prompt on resume too. Without the
           // options the agent falls back to its defaults (--tools default, --setting-sources=user,
@@ -1330,7 +1341,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           sessionId = resumeId;
           replayFull = false;
           cwd = resumeCwd;
-          carriedCps = held?.edited ? verifiedCheckpoints(resumeCps, hist) : resumeCps;
+          carriedCps = held.edited ? verifiedCheckpoints(resumeCps, hist) : resumeCps;
           seedSysHash = typeof po.resumeSysHash === "string" ? po.resumeSysHash : undefined;
           defaultEffort = ownEffort(resumed, meta);
           agentModel = configOption(resumed, "model");
@@ -1446,14 +1457,16 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (!replayFull && ctrl.smartRevert !== false) this.recordCheckpoint(t, hist, resumeLen);
     // Resume: the registry may lag behind (process died mid-turn), and the agent's own
     // last answer follows the recorded point — the resumed session already has it.
-    const tail = replayFull ? hist : this.dropOwnLead(t, hist.slice(resumeLen));
+    const rawTail = replayFull ? hist : hist.slice(resumeLen);
+    const tail = replayFull ? hist : this.dropOwnLead(t, rawTail);
     if (DEBUG && !replayFull) dbg(`resume — catch-up ${tail.length} msg(s)`);
     const ctxBlocks = this.contextBlocks(t, options.prompt, ctrl);
     // After the context blocks: the stored `sysHash` says what the transcript now holds.
     this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key), sentEnd(hist));
     const promptBlocks = [
       ...ctxBlocks,
-      ...(tail.length ? this.blocksFor(tail, t, replayFull ? "replay" : "tail") : [{ type: "text", text: "" }]),
+      ...(tail.length ? this.blocksFor(tail, t, replayFull ? "replay" : "tail")
+        : rawTail.length ? [{ type: "text", text: "" }] : this.lastUserBlocks(hist)),
       ...this.cwdNote(t, po),
     ];
     // Split replay: a replayed history is ONE transcript entry, so a later revert to the
@@ -1603,11 +1616,12 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       }
       return from > 0 ? { id: live.sessionId, cwd: live.cwd, from, waiting: [...live.pendingTools], prefixes: live.ownPrefixes } : undefined;
     }
-    if (!po.resumeId || (po.resumeConvKey && po.resumeConvKey !== convKey)) return undefined;
+    const held = this.registeredExtent(po, hist);
+    if (!po.resumeId || (po.resumeConvKey && po.resumeConvKey !== convKey && !held?.edited)) return undefined;
     return {
       id: String(po.resumeId),
       cwd: typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd(),
-      from: this.registeredExtent(po, hist)?.len ?? (typeof po.resumeLen === "number" ? po.resumeLen : 0),
+      from: held?.len ?? (typeof po.resumeLen === "number" ? po.resumeLen : 0),
       waiting: [],
       prefixes: Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [],
     };
@@ -2024,8 +2038,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       });
     }
     const cls = mode === "v2" ? anchors : legacy;
-    // A history that opens with another message was compacted: that has its own handling.
-    if (cls.kind === "append" || anchors.kind === "append" || anchorsOf(hist)[0]?.key !== t.sentAnchors[0]) return cls;
+    if (cls.kind === "append" || anchors.kind === "append") return cls;
     const seen = seenDespiteEdits(t.sentEnd, hist);
     return seen === undefined ? cls : { kind: "append", fromIndex: seen, edited: true };
   }
@@ -3662,15 +3675,13 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return { ...(result ?? {}), content: [...content, note] };
   }
 
-  /** Only the last user message (delta for a persistent session). */
-  private lastUserBlocks(prompt: LanguageModelV3CallOptions["prompt"]): any[] {
-    for (let i = prompt.length - 1; i >= 0; i--) {
-      if (prompt[i].role === "user") {
-        const b = this.messageToBlocks(prompt[i], false, null);
-        if (b.length) return b;
-      }
+  /** The user's latest messages: all of those that follow each other, as the last one may be a plugin's note. */
+  private lastUserBlocks(hist: any[]): any[] {
+    const blocks: any[] = [];
+    for (let i = hist.length - 1; i >= 0 && (hist[i].role === "user" || !blocks.length); i--) {
+      if (hist[i].role === "user") blocks.unshift(...this.messageToBlocks(hist[i], false, null));
     }
-    return [{ type: "text", text: "" }];
+    return blocks.length ? blocks : [{ type: "text", text: "" }];
   }
 
   /** Find the live conversation whose deferred tool-calls/permissions this prompt
