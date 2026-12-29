@@ -124,12 +124,19 @@ function codeModeSection(system: string): string {
 }
 
 /** OpenCode's record of a tool the user interrupted (or that never got a result):
- *  V2 sends it as a TEXT output holding `{"error":{"type":"aborted",…}}`. */
+ *  V2 sends it as a TEXT output that opens with `{"error":{"type":"aborted",…}`. (A result that
+ *  only quotes one further on, like this file when the agent reads it, is a result.) */
 function isInterrupted(output: any): boolean {
   const v = output?.value;
-  const text = typeof v === "string" ? v : v != null ? JSON.stringify(v) : "";
-  if (/"type"\s*:\s*"aborted"/.test(text)) return true;
-  return /^(Tool execution interrupted|Tool result missing)/.test(text.trim());
+  const text = (typeof v === "string" ? v : v != null ? JSON.stringify(v) : "").trim();
+  if (/^\{\s*"error"\s*:\s*\{[^{}]*"type"\s*:\s*"aborted"/.test(text)) return true;
+  return /^(Tool execution interrupted|Tool result missing)/.test(text);
+}
+
+/** A tool call in `hist` by its id: the part that makes it, and the one with its result. */
+function partsOf(hist: any[], toolCallId: string): any[] {
+  return hist.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    .filter((p) => p?.toolCallId === toolCallId && (p.type === "tool-call" || p.type === "tool-result"));
 }
 
 /** Whether the agent cuts a fork at an ACP cursor (see `forkByCursor`). `auto` decides by the
@@ -651,8 +658,11 @@ function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {
   });
 }
 
-/** How long a restart or a resume waits for `session/close` to reach the agent. */
+/** How long a restart waits for `session/close` to reach the agent. */
 const CLOSE_WAIT_MS = 1500;
+
+/** What the agent is told when a request brings nothing it doesn't have (Claude Code's own words for it). */
+const GO_ON = { type: "text", text: "Continue from where you left off." } as const;
 
 /** The last message of the prompt is a tool result: the call continues a tool loop. */
 function endsWithToolResult(prompt: LanguageModelV3CallOptions["prompt"]): boolean {
@@ -1247,10 +1257,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           // sent the prompt): it already has it, so it isn't sent back.
           const rawTail = hist.slice(cls.fromIndex);
           const tail = this.dropOwnLead(live, rawTail);
+          const news = this.blocksFor(tail, live);
           const blocks = [
             ...this.contextBlocks(live, options.prompt, ctrl),
             ...lead,
-            ...(tail.length ? this.blocksFor(tail, live) : rawTail.length ? [] : this.lastUserBlocks(hist)),
+            ...(news.length ? news : this.againBlocks(hist)),
             ...this.cwdNote(live, po),
           ];
           this.decide(options, {
@@ -1261,7 +1272,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           this.markKnown(live, hist);
           this.persistLink(live, hist.length, live.sentAnchors);
           if (this.cancelledBeforePrompt(ref, live)) return;
-          this.sendPrompt(live, blocks.length ? blocks : [{ type: "text", text: "" }]);
+          this.sendPrompt(live, blocks);
           return;
         }
       }
@@ -1305,6 +1316,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     let agentModel: string | undefined;
     let meta: any;
     let carriedCps: Checkpoint[] = [];
+    // Calls the resumed session made whose results nobody took back to it.
+    let late: string[] = [];
     // The registry's `sysHash` of a plain resume (not a fork: a fork is cut at a checkpoint, and
     // the stored hash describes the latest state): the operator's instructions it holds.
     let seedSysHash: string | undefined;
@@ -1331,7 +1344,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           // project,local, no --strict-mcp-config) and the resumed session regains native tools +
           // the claude.ai connectors; without the prompt it loses the session's system prompt.
           meta = this.sessionMeta(options.prompt, ctrl, tools, resumeCwd);
-          if (droppedClose && resumeId === droppedId) await settleWithin(droppedClose, CLOSE_WAIT_MS);
+          const unanswered = this.lateCalls(hist, resumeLen, resumePrefixes);
+          const closing = this.takeOver(resumeId, unanswered);
+          if (droppedClose && resumeId === droppedId) closing.push(droppedClose);
+          if (closing.length) await settleWithin(Promise.all(closing), SETTLE_MS);
           const resumed = await this.conn.unstable_resumeSession({
             sessionId: resumeId,
             cwd: resumeCwd,
@@ -1341,6 +1357,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           sessionId = resumeId;
           replayFull = false;
           cwd = resumeCwd;
+          late = unanswered;
           carriedCps = held.edited ? verifiedCheckpoints(resumeCps, hist) : resumeCps;
           seedSysHash = typeof po.resumeSysHash === "string" ? po.resumeSysHash : undefined;
           defaultEffort = ownEffort(resumed, meta);
@@ -1457,16 +1474,18 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (!replayFull && ctrl.smartRevert !== false) this.recordCheckpoint(t, hist, resumeLen);
     // Resume: the registry may lag behind (process died mid-turn), and the agent's own
     // last answer follows the recorded point — the resumed session already has it.
-    const rawTail = replayFull ? hist : hist.slice(resumeLen);
-    const tail = replayFull ? hist : this.dropOwnLead(t, rawTail);
+    const tail = replayFull ? hist : this.dropOwnLead(t, hist.slice(resumeLen));
     if (DEBUG && !replayFull) dbg(`resume — catch-up ${tail.length} msg(s)`);
     const ctxBlocks = this.contextBlocks(t, options.prompt, ctrl);
     // After the context blocks: the stored `sysHash` says what the transcript now holds.
     this.persistLink(t, hist.length, anchorsOf(hist).map((a) => a.key), sentEnd(hist));
+    // One the user interrupted has nothing to tell: that is what the transcript says of it already.
+    const lateBlocks = this.waitingBlocks(t, hist, late.filter((id) => !partsOf(hist, id).some((p) => isInterrupted(p.output))));
+    const news = this.blocksFor(tail, t, replayFull ? "replay" : "tail");
     const promptBlocks = [
       ...ctxBlocks,
-      ...(tail.length ? this.blocksFor(tail, t, replayFull ? "replay" : "tail")
-        : rawTail.length ? [{ type: "text", text: "" }] : this.lastUserBlocks(hist)),
+      ...lateBlocks,
+      ...(news.length ? news : lateBlocks.length ? [GO_ON] : this.againBlocks(hist)),
       ...this.cwdNote(t, po),
     ];
     // Split replay: a replayed history is ONE transcript entry, so a later revert to the
@@ -1496,7 +1515,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     }
     this.decide(options, {
       decision: replayFull ? "new" : "resume", session: sessionId, keys: keys.length,
-      tail: tail.length, chars: blocksChars(promptBlocks),
+      tail: tail.length, ...(late.length ? { late } : {}), chars: blocksChars(promptBlocks),
     });
     this.markKnown(t, hist);
     if (this.cancelledBeforePrompt(ref, t)) return;
@@ -1618,12 +1637,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     }
     const held = this.registeredExtent(po, hist);
     if (!po.resumeId || (po.resumeConvKey && po.resumeConvKey !== convKey && !held?.edited)) return undefined;
+    const from = held?.len ?? (typeof po.resumeLen === "number" ? po.resumeLen : 0);
+    const prefixes: string[] = Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [];
     return {
       id: String(po.resumeId),
       cwd: typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd(),
-      from: held?.len ?? (typeof po.resumeLen === "number" ? po.resumeLen : 0),
-      waiting: [],
-      prefixes: Array.isArray(po.resumeIdPrefixes) ? po.resumeIdPrefixes.map(String) : [],
+      from,
+      waiting: this.lateCalls(hist, from, prefixes),
+      prefixes,
     };
   }
 
@@ -3382,21 +3403,73 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return blocks.length ? blocks : [{ type: "text", text: "" }];
   }
 
-  /** The calls in `hist` that the source of a fork still waited for, and what they returned in
-   *  OpenCode meanwhile: the transcript the fork copies has neither. */
+  /** Calls of the agent's own in `hist` that it never got the results of, and those results as OpenCode has
+   *  them: the ones a fork's source still waits for, or a reopened session's last ones (`lateCalls`). Whole,
+   *  images included, as the agent would have got them. */
   private waitingBlocks(t: TurnState, hist: any[], waiting: string[]): any[] {
-    const notOwn = { ...t, ownPrefixes: [] };
     // Each call next to its result: they may be several to the same tool.
-    const inner = waiting.flatMap((id) => hist.flatMap((m) => {
-      const content = Array.isArray(m.content) ? m.content.filter((p: any) => p?.toolCallId === id) : [];
-      return content.length ? this.renderMessage({ ...m, content }, notOwn) : [];
+    const inner = waiting.flatMap((id) => partsOf(hist, id).flatMap((part) => {
+      const name = tagName(t, part.toolName);
+      if (part.type === "tool-call") {
+        const input = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? {});
+        return [{ type: "text", text: `<tool_call name="${name}">${input}</tool_call>` }];
+      }
+      const { content } = this.toMcpResult(part.output) as { content: any[] };
+      const text = content.filter((c) => c.type === "text").map((c) => c.text).join("");
+      return [
+        { type: "text", text: `<tool_result name="${name}">${stripInjected(text)}</tool_result>` },
+        ...content.filter((c) => c.type === "image" && this.promptCaps.image),
+      ];
     }));
     if (!inner.length) return [];
     return [
-      { type: "text", text: "<latest_tool_calls>\n(You made these calls right before this message. One without a result is still running.)" },
+      { type: "text", text: "<latest_tool_calls>\n(You made these calls right before this message, and this is what they returned: tool results like any other, even if you see the calls as interrupted. One without a result is still running.)" },
       ...inner,
       { type: "text", text: "</latest_tool_calls>" },
     ];
+  }
+
+  /** The agent's own calls (`prefixes`) in `hist` from `from` on whose results can't have reached it, as it was last
+   *  sent something there: those of its last step. It made that one with the results of the steps before, and an
+   *  answer right after it with its own (the registry was behind). */
+  private lateCalls(hist: any[], from: number, prefixes: string[]): string[] {
+    let answered = false;
+    for (let i = hist.length - 1; i >= from; i--) {
+      const { role, content } = hist[i];
+      if (role === "user") answered = false;
+      if (role !== "assistant") continue;
+      const calls = (Array.isArray(content) ? content : []).filter((p: any) => p?.type === "tool-call").map((p: any) => String(p.toolCallId));
+      const own = calls.filter((id: string) => prefixes.some((p) => id.startsWith(p)));
+      if (own.length) return answered ? [] : own;
+      answered = !calls.length;
+    }
+    return [];
+  }
+
+  /** Another instance of the provider in this process may still have the Claude Code session `id` open: the one
+   *  OpenCode replaced when it reloaded its plugins (its turn waits for a tool whose result now comes here), or
+   *  another provider's the user switched from. It lets go of the session before this one opens it: hours later it
+   *  would give up, and write that interruption into the transcript after everything said since — where Claude Code
+   *  goes on from when the session is next opened. For the same reason a wait for a call the conversation has
+   *  already left behind (`late` has the current ones) is left alone. Returns the closes under way.
+   *  The other instance may be another version of this one, so the members used here keep their names. */
+  private takeOver(id: string, late: string[]): Promise<unknown>[] {
+    const closing: Promise<unknown>[] = [];
+    for (const other of liveOrchestrators() as Set<any>) {
+      const t: TurnState | undefined = other === this ? undefined : other.byAcpSession?.get?.(id);
+      if (!t) continue;
+      const waits = [...(t.pendingTools ?? []), ...(t.pendingPermissions?.keys?.() ?? [])];
+      if (waits.length && !waits.some((x) => late.includes(x))) continue;
+      dbg(`taking session ${id} over from another instance of the provider`);
+      try {
+        if (t.controller && other.supersede) other.supersede(t);
+        else if (waits.length || t.inflight) other.abortTurn(t, "taken over by another instance of the provider");
+        closing.push(Promise.resolve(other.endTurn(t)));
+      } catch (e) {
+        dbg(`the other instance kept session ${id}: ${errorText(e)}`);
+      }
+    }
+    return closing;
   }
 
   private replayBlocks(msgs: any[], t: TurnState | null, contextOnly = false): any[] {
@@ -3675,13 +3748,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return { ...(result ?? {}), content: [...content, note] };
   }
 
-  /** The user's latest messages: all of those that follow each other, as the last one may be a plugin's note. */
-  private lastUserBlocks(hist: any[]): any[] {
-    const blocks: any[] = [];
-    for (let i = hist.length - 1; i >= 0 && (hist[i].role === "user" || !blocks.length); i--) {
-      if (hist[i].role === "user") blocks.unshift(...this.messageToBlocks(hist[i], false, null));
-    }
-    return blocks.length ? blocks : [{ type: "text", text: "" }];
+  /** The prompt of a request with nothing in it that the agent doesn't have (the same one again, after an error): the
+   *  user's messages it ends with, all of them, as the last one may be a plugin's note. In the middle of its work
+   *  there may be none, or only such notes: it is told to go on, not asked the turn's question again. */
+  private againBlocks(hist: any[]): any[] {
+    let from = hist.length;
+    while (from > 0 && hist[from - 1].role === "user") from--;
+    const blocks = hist.slice(from).flatMap((m) => this.messageToBlocks(m, false, null));
+    return !blocks.length || hist[from - 1]?.role === "tool" ? [...blocks, GO_ON] : blocks;
   }
 
   /** Find the live conversation whose deferred tool-calls/permissions this prompt

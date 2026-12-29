@@ -65,7 +65,7 @@ class McpClient {
 }
 
 /**
- * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean, newSessionDelayMs?: number, newSessionError?: string, forkDelayMs?: number, sessionDelete?: boolean, efforts?: string[] }} [opts]
+ * @param {{ promptQueueing?: boolean, resumeFails?: boolean, cancelDelayMs?: number, lazyTools?: boolean, newSessionDelayMs?: number, newSessionError?: string, forkDelayMs?: number, sessionDelete?: boolean, closeDelayMs?: number, efforts?: string[] }} [opts]
  *  promptQueueing (default true) mirrors claude-agent-acp 0.31: a prompt sent while
  *  another is running resolves the running one with `end_turn` and takes over.
  *  lazyTools (default false): on `tools/list_changed` the agent does not re-fetch the list;
@@ -233,6 +233,8 @@ export function createFakeAgent(opts = {}) {
     async extMethod(method, params) {
       emit({ type: "ext", method, params });
       if (method === "session/close" || (method === "session/delete" && opts.sessionDelete)) {
+        // closeDelayMs: the session takes a while to end, as when a turn has to be stopped first.
+        if (opts.closeDelayMs) await new Promise((r) => setTimeout(r, opts.closeDelayMs));
         const s = sessions.get(params.sessionId);
         s?.mcp?.close();
         sessions.delete(params.sessionId);

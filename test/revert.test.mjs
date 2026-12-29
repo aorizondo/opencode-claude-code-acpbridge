@@ -465,7 +465,7 @@ test("the same request again, after a failure, sends the last messages again and
   const r2 = run(s.model, opts(again, { session: ses }));
   const p2 = await s.agent.next("prompt", (e) => /plan v1/.test(e.text));
   assert.match(p2.text, /dos[\s\S]*plan v1/, "what the user asked, not only the plugin's note");
-  assert.doesNotMatch(p2.text, /uno|R1/);
+  assert.doesNotMatch(p2.text, /uno|R1|left off/);
   await reply(s.agent, p2.sessionId, r2, "R2");
   s.done();
   const n = setup({ claudeCode: { historyMode: "v2" } });
@@ -474,7 +474,7 @@ test("the same request again, after a failure, sends the last messages again and
     const p = await n.agent.next("prompt", (e) => /plan v1/.test(e.text));
     assert.equal(p.sessionId, t1.sid);
     assert.match(p.text, /dos[\s\S]*plan v1/);
-    assert.doesNotMatch(p.text, /uno|R1/, "the registered session has the rest");
+    assert.doesNotMatch(p.text, /uno|R1|left off/, "the registered session has the rest");
     await reply(n.agent, p.sessionId, r, "R2");
     assert.deepEqual(opened(n.agent), ["resumeSession"]);
   } finally { n.done(); }

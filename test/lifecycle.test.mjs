@@ -70,6 +70,31 @@ test("agent death mid-turn: the turn fails at once and the next one resumes on a
   } finally { done(); }
 });
 
+test("agent death while OpenCode runs a tool: the new agent gets the tool's result and goes on", async () => {
+  const { agents, kills, model, done } = respawning();
+  try {
+    const hist = [SYS, user("lee x")];
+    const r1 = run(model, opts(hist, { session: "ses_lc13" }));
+    await waitFor(() => agents.length === 1);
+    const ns = await agents[0].next("newSession");
+    await agents[0].next("prompt");
+    agents[0].callTool(ns.sessionId, "read", { path: "x" }).catch(() => {});
+    const [tc] = callsOf(await within(r1.done, 2000, "tool step"));
+    kills[0]();
+    await waitFor(() => model.sessions.size === 0);
+    const cont = [...hist, asst(call(tc.toolCallId, "read", { path: "x" })), result(tc.toolCallId, "read", "contenido")];
+    const r2 = run(model, opts(cont, { session: "ses_lc13", extra: registryOptions("ses_lc13") }));
+    await waitFor(() => agents.length === 2);
+    assert.equal((await agents[1].next("resumeSession")).sessionId, ns.sessionId);
+    const p = await agents[1].next("prompt");
+    assert.match(p.text, /contenido[\s\S]*continue from where you left off/i);
+    assert.doesNotMatch(p.text, /lee x/, "the question is not asked again");
+    await agents[1].chunk(ns.sessionId, "leído");
+    agents[1].endTurn(ns.sessionId);
+    assert.equal(textOf(await within(r2.done, 2000, "the turn goes on")), "leído");
+  } finally { done(); }
+});
+
 test("a JSON-RPC error object from the agent reaches OpenCode as a readable Error", async () => {
   const { model, done } = setup({ agent: { newSessionError: "session quota boom" } });
   try {
@@ -183,6 +208,13 @@ test("/restart-acp while OpenCode runs a tool: the continuation with its result 
     assert.equal(rep.interrupted, 1);
     const cont = [...hist, asst(call(tc.toolCallId, "read", { path: "x" })), result(tc.toolCallId, "read", "contenido")];
     await assert.rejects(run(model, opts(cont, { session: "ses_lc7" })).done, /restarted/);
+    // …and the user's next message brings what the tool returned.
+    const r2 = run(model, opts([...cont, user("sigue")], { session: "ses_lc7", extra: registryOptions("ses_lc7") }));
+    await waitFor(() => agents.length === 2);
+    assert.equal((await agents[1].next("resumeSession")).sessionId, ns.sessionId);
+    assert.match((await agents[1].next("prompt")).text, /contenido[\s\S]*sigue$/);
+    agents[1].endTurn(ns.sessionId);
+    await within(r2.done, 2000, "the next turn");
   } finally { done(); }
 });
 
