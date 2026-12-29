@@ -552,7 +552,8 @@ through the plugin's `context` hook. They are applied **live** (`setSessionMode`
 - **Resuming without resending history.** `~/.acp-model-provider/sessions.json` maps each
   OpenCode session to its Claude Code session. On reopening, the provider resumes it
   (`resumeSession`) instead of replaying the whole history. Entries older than 30 days are
-  pruned automatically, and the file keeps at most 500.
+  pruned automatically, and the file keeps at most 500. A tool that was still running then (OpenCode
+  reloaded its plugins, the agent died) loses nothing: its result goes with the next prompt.
 - **Titles.** Under `systemPromptMode: "pointer"` (the default) OpenCode's title instructions do
   reach Claude, which would answer the message instead of titling it. So the plugin titles sessions from their
   first message, with no model call. `titleFromModel: true` restores the model call.
@@ -696,6 +697,9 @@ model in the same conversation, in both directions, and carry on.
   "forgets" the undone part, with no replay and the prefix still cached. When there's no fork
   point (e.g. after restarting the process), a new session is created. A full replay is
   bounded (~400K characters) and labelled as history, with your current request apart.
+- **What other plugins change in the history** (a note added to every request, an old message
+  rewritten or hidden) isn't taken for a revert. Claude keeps the messages as it first got them, so a
+  secret that a plugin redacts later stays in the Claude session that already read it.
 
 Every decision is logged in `~/.acp-model-provider/logs/acp-YYYYMMDD.log`: reuse,
 continuation, new session, `historyMode: "shadow"` disagreements… In a normal conversation

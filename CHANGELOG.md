@@ -8,6 +8,22 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **What other plugins change in the history was taken for a revert.** With a plan note that changes at
+  every step, or a secret redacted later in the old messages, the Claude session was copied and part of the
+  conversation sent again on every message, or all of it in a new session. While Claude's last tool call is
+  still in the history, nothing was undone. Claude keeps the messages as it first got them: a secret that a
+  plugin redacts later stays in the session that already read it.
+- **The result of a tool was lost when OpenCode reloaded its plugins while it ran**, when the agent process
+  died, or when it took more than two hours (a question answered the next day). Claude got an empty prompt,
+  and called the tool again or gave up. The result now goes with the next prompt.
+- **A conversation could forget everything said since a plugin reload.** The instance of the provider that
+  OpenCode had replaced went on waiting for that tool. Two hours later it gave up, and Claude Code took that
+  old point for the end of the conversation when it next opened it. It now lets go of the session first.
+- **A request repeated after an API error in the middle of the work** asked Claude the same question again, or
+  sent it an empty prompt. It is told to go on.
+
 ## [0.20.1] — 2026-12-29
 
 ### Fixed

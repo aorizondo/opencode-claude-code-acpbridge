@@ -119,6 +119,15 @@ conversation**.
   - `historyMode` decides which one acts; `shadow` logs every disagreement.
   - The incoming prompt is classified as *append* (send only the tail), *revert* or
     *divergence*.
+  - `sentEnd` (how the history it was sent ended) tells a revert from what other plugins do to the
+    requests: a plan note on every step, a secret redacted in every old message, the first message
+    hidden. Undoing cuts the history at a user message and takes all that follows along, so while the
+    agent's own last tool call is still there, everything before it is known, whatever its text says
+    now (`seenDespiteEdits`), unless there are more user messages before it than there were. From then
+    on only the checkpoints that still match (`verifiedCheckpoints`) serve for a revert.
+  - Still taken for a revert, or replayed: the first resume of a link written before 0.20.2 (it has no
+    `sentEnd`) if a plugin changed something, a changed first message in a conversation without tool
+    calls, and a note that changed right after a turn was stopped on a tool's result.
   - The tail is cleaned of the agent's **own output** (`dropOwnLead`: emitted texts in
     `ownTexts`, ids with its own prefix in `ownPrefixes`).
   - Another model's turns travel as `<other_model_turn>`. A full replay is a bounded
@@ -127,6 +136,13 @@ conversation**.
   completion of an old one, cancelled or merged by the agent's prompt queue, is ignored.
   `abortTurn` cancels, rejects the deferred MCP calls and drains pending permissions; `settle`
   waits for the old prompt to finish.
+- **One instance per Claude Code session** (`takeOver`). When OpenCode reloads its plugins, the old
+  instance lives on, and a turn of its may wait for a tool whose result now comes to the new one. Left
+  there, it gives up two hours later: Claude Code hangs the interruption from that old call, marks it as
+  the session's last point (`last-prompt`), and the next reopening follows it and forgets all that was
+  said since. So before reopening a session, any other instance that has it open closes it. That one may
+  be another version of this package: `byAcpSession`, `supersede`, `abortTurn` and `endTurn` keep their
+  names. A wait the conversation has already left behind is not touched: that would write that very branch.
 - **Stream buffer** (`emit`/`flushPending`): text and thinking arrive over the ACP stdio,
   while tool calls arrive over the host's TCP socket, with no guaranteed order. When a tool
   call closes the stream, whatever keeps arriving is **buffered** and flushed into the
@@ -238,7 +254,8 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
 - **`session.hook("context")`**, also for the `compaction` and `generate` calls (only for the
   `acp` provider), injects per call:
   - `ocSession`/`ocAgent`/`requestKind`;
-  - the registry's `resumeId`/`resumeLen`/`resumeLastUsage`/`resumeConvKey`/`resumeIdPrefixes`;
+  - the registry's `resumeId`/`resumeLen`/`resumeLastUsage`/`resumeConvKey`/`resumeIdPrefixes`, and
+    `resumeSentHash`/`resumeSentEnd`, the proof of what the session was sent;
   - the agent's Claude options (`mode`, native toggles…);
   - `pairedAgent` (with pairing on): whether the agent is one of ours. The provider throws
     `pairingError` (400, `x-should-retry: false`) on `false`, before touching the agent.
@@ -355,7 +372,11 @@ travels:
   warm. Turns by another model (after a model switch) travel as `<other_model_turn>`.
 - **Resume** (new process): the `context` hook brings `resumeId`/`resumeLen` from the
   `sessions.json` registry. If the history grew without diverging and the conversation key
-  matches, `unstable_resumeSession(acpSessionId)` resumes it and only the unseen part travels.
+  matches, `unstable_resumeSession(acpSessionId)` resumes it and only the unseen part travels. The
+  results of its last tool calls, if no live turn was left to take them (`lateCalls`), go first, as
+  `<latest_tool_calls>`.
+- **The same request again** (after an error): the user's last messages, or, in the middle of the work,
+  "Continue from where you left off." (`againBlocks`).
 - **Profile change** (`cfgKey`): fork of the live session with the new options, no replay.
 - **System prompt change** (only when it travels: `append`/`replace`): a new session with a
   bounded replay.
