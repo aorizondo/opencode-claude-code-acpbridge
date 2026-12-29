@@ -8,6 +8,34 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`/btw` was answered in the main conversation, and its panel failed.** OpenCode sends a side question
+  (`session.generate`) with the conversation's id and its tools, so it was taken for the user's next
+  turn: the running one was cancelled and the texts got mixed. It is now answered by a fork of the
+  Claude Code session, deleted right after: it knows the whole conversation, reads its prompt cache and
+  runs no tools, and the conversation never sees it.
+- **A compaction in the background of a turn stopped that turn.** Same cause. With the session busy, a
+  fork answers it; with no live session, a fork of the registered one, instead of adding the request to
+  the conversation as a turn.
+- **A compaction's summary lacked what other models had done** since Claude's last turn.
+- **Effort on models your Claude Code doesn't list yet** (Opus 5.6 on Claude Code 2.1.352). The agent
+  offers no effort for them, so a session that changed to one ran at Claude Code's own (`medium` instead
+  of `xhigh`), with only a warning in the log. The session is re-opened in a new process at the effort you
+  picked, with its context.
+- **Every new folder launched Claude Code just to list its agents**, and its models waited for that
+  (about 3 s). OpenCode's sessions without a project get a new folder each. The folders that bring no
+  agents or plugin settings of their own now share one list, and an expired list is used at once and
+  refreshed in the background.
+- **A project's own Claude Code agents were not offered.** They were asked for in the server's folder, not
+  the project's. Their files are looked up as Claude Code does: from the session's folder up to the root of
+  the repository, or in the main checkout for a linked worktree whose root has none.
+- **A session whose folder was deleted** kept retrying for 85 s and then showed the agent's raw error. It
+  fails at once and says which folder is missing.
+- **OpenCode 2.6 didn't show the text of the bridge's errors** (usage limit, `/restart-acp`, reserved
+  model), only "Provider request failed with HTTP 402". It reads the response body, which now carries it.
+- The reset time in the usage-limit message could end in a stray `{`.
+
 ## [0.20.0] — 2026-12-27
 
 ### Added

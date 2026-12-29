@@ -200,7 +200,9 @@ replay, no new process. The same goes for the agent's mode (`session/set_mode`) 
 **Effort** (how hard Claude thinks) is exposed as model **variants**: `acp/sonnet#low` …
 `#medium`, `#high`, `#xhigh`, `#max` (V2 syntax `provider/model#variant`). It is applied live
 (`setSessionConfigOption`); the model **without** a variant goes back to the session's own
-effort. Pick one in the TUI, or set it per agent (see [Agents and subagents](#agents-and-subagents)) or for the whole
+effort. A model your Claude Code doesn't list yet (Opus 5.6 on Claude Code 2.1.352) takes no live
+change: its session is re-opened in a new process at the effort you picked, with its context. A newer
+Claude Code avoids that. Pick one in the TUI, or set it per agent (see [Agents and subagents](#agents-and-subagents)) or for the whole
 provider:
 
 ```jsonc
@@ -293,7 +295,7 @@ the provider.
 | --- | --- | --- | --- | --- |
 | `command` | `string` | `ACP_COMMAND` | — | ACP agent command, e.g. `"claude-agent-acp"`. **Without it the plugin doesn't register anything** (manual setup, see below). |
 | `args` | `string[]` | `ACP_ARGS` (JSON array or space-separated) | — | Arguments for `command`. |
-| `cwd` | `string` | `ACP_CWD` | each session's OpenCode directory | Working directory of every Claude Code session. Unset, each session works in the directory of its OpenCode session; set, all of them use this one. Claude Code's `PWD` is set to the same directory, so its `# Environment` note and shell agree. A session keeps the directory it was created in: when OpenCode's directory moves, the next prompt names the new one (no fork). |
+| `cwd` | `string` | `ACP_CWD` | each session's OpenCode directory | Working directory of every Claude Code session. Unset, each session works in the directory of its OpenCode session; set, all of them use this one. Claude Code's `PWD` is set to the same directory, so its `# Environment` note and shell agree. A session without a project works in the folder OpenCode makes for it. A session keeps the directory it was created in: when OpenCode's directory moves, the next prompt names the new one (no fork). If the first one is deleted later, a restart opens a new session in the current one, with the history. |
 | `stripEnvironment` | `boolean` | — | `true` | Replaces OpenCode's `<env>` block, and the sentence that introduces it (one Anthropic's classifier flags), with an instruction to discover the environment with tools. The temporary-directory hint and, on a paired machine, the machine notice are kept. Its Working directory becomes the Claude session cwd. `false` leaves OpenCode's block untouched. |
 | `env` | `Record<string,string>` | — | — | Extra environment variables for the agent process. |
 | `claudeExecutable` | `string` | `CLAUDE_CODE_EXECUTABLE` | `command -v claude` | Path to the `claude` binary. |
@@ -445,10 +447,11 @@ as usual, as a variant of the `acp/…` model.
 ### Your Claude Code agents
 
 The agents you defined for Claude Code are also OpenCode **subagents**, in every `systemPromptMode`:
-`~/.claude/agents/*.md` (or `<configDir>/agents/`), `.claude/agents/*.md` in the project, and the
-`agents/` folder of each plugin installed for your config (listed in `<configDir>/plugins/installed_plugins.json`;
-the project's installs count only in that project). The agent lists the agents it can load, and the plugin
-reads each one's file:
+`~/.claude/agents/*.md` (or `<configDir>/agents/`), `.claude/agents/*.md` in the project (from the
+session's folder up to the root of its git repository; a linked worktree whose root has none gets the main
+checkout's), and the `agents/` folder of each plugin installed for your config (listed in
+`<configDir>/plugins/installed_plugins.json`; the project's installs count only in that project). The agent
+lists the agents it can load, and the plugin reads each one's file:
 
 - a user or project file matches a listed name by its frontmatter `name` (or its file name without
   `.md`); the project's file wins over the user's. A plugin agent is named `plugin:agent` by Claude
@@ -667,19 +670,24 @@ model in the same conversation, in both directions, and carry on.
   (`nativeActivity`), so the other model sees it.
 - **Usage limit.** If your Claude quota runs out, the error says so plainly and isn't retried
   in a loop:
-  `Claude Code: usage limit reached (resets: <when>). Switch to another agent in OpenCode (not
-  Claude Code agents) to continue with its model; the Claude Code session is kept for when you come back.`
+  `Claude Code: usage limit reached (resets: <when>). Switch to another model in OpenCode to
+  continue; the Claude Code session is kept for when you come back.`
 - **Typing while Claude works** (*steer*), or **interrupting and typing something else**, both
   work:
   - your message reaches Claude, through Claude Code's own queue or together with the pending
     tool result;
   - an interrupted turn is cancelled on the agent before the new one starts.
+- **Side questions** (`/btw`) go to a fork of the Claude session, deleted once it has answered: it
+  knows the whole conversation and reads its prompt cache. It runs no tools, doesn't stop the turn
+  that is running, and the conversation never sees it. Right after an undo, it may still know the
+  undone turns.
 - **Changing agent** (`claude` ↔ `claude-plan` …) or **toolset** keeps the session,
   live. Moving to an agent with **another native profile** forks the session.
 - **Changing `acp` model** (opus ↔ sonnet) keeps the session (`session/set_model`).
 - **Compaction.** Claude compacts its own session before OpenCode would (`autoCompactPct`). If
   OpenCode compacts anyway, the summary is asked of the **live session**, with a warm cache,
-  not of a new session holding the whole history. With `historyMode: "v2"`, the session also
+  not of a new session holding the whole history. While a turn is running (OpenCode also compacts in
+  the background) it is asked of a fork, and the turn goes on. With `historyMode: "v2"`, the session also
   compacts natively and **adopts** OpenCode's checkpoint, or catches up on another model's
   checkpoint, without a new session.
 - **Reverting** forks the session just before the reverted message (`smartRevert`). Claude
@@ -774,12 +782,13 @@ per turn decision.
 | `API Error: 400 … extra usage` | The system prompt triggered Anthropic's classifier. Use `systemPromptMode: "preset"` (the opt-out from the `pointer` default) or a Claude Code agent. Typical causes: `append`/`replace`, or an agent from another plugin with an aggressive system prompt. See [Billing](#billing-subscription-vs-extra-usage). |
 | `Authentication required` | Claude Code isn't logged in, or the isolated config dir has no credentials. Run `claude` and log in; with `configDir: "isolated"` the provider links `~/.claude/.credentials.json` automatically. |
 | Claude says it has no `read` / doesn't use the tools | The internal MCP server must run with `node` (on the `PATH`). Override with `ACP_RUNTIME_NODE`. |
-| `Claude Code: usage limit reached …` | Your subscription limit. Switch to another agent (not a Claude Code agent) and come back later: the session is kept. |
+| `Claude Code: usage limit reached …` | Your subscription limit. Switch to another model and come back later: the session is kept. |
+| `Claude Code: this session's folder is not there any more …` | It was deleted while OpenCode had the session open (a removed worktree, for example). Create it again or move the session to another folder, then send the message again. |
 | `Claude Code: the model … is reserved for the Claude Code agents` | An `acp` model was used by another agent. Pick a Claude Code agent, or another model for that agent. See [pairing](#models-are-paired-with-the-claude-code-agents). |
 | Many `shadow-diff` lines in the log | With `historyMode: "shadow"`, each one is a turn where the new fingerprint would have decided differently. If they're all `legacy: diverged` → `anchors: append`, `"v2"` would save those replays. |
 | Token usage out of control / `cacheR` at 0 | With `ACP_DEBUG=1`, look for `dropping session … —` on every turn, which names the reason. See [Switching models](#switching-models-mid-session-and-token-cost). |
 | Context keeps growing and OpenCode doesn't compact | OpenCode compacts against the window the bridge announces: with `contextWindows` (default) the one Claude Code reported for that model in its last turn (1M for every current model on a Max account in December 2026). Set `contextWindows` by hand (e.g. `{ "default": 400000 }`) for earlier compaction. |
-| No reasoning block | Check that `thinking` isn't `display:"omitted"` / `type:"disabled"`, and look in the log for a note saying an `effort` value could not be applied. |
+| No reasoning block | Check that `thinking` isn't `display:"omitted"` / `type:"disabled"`, and look in the log for a note saying an `effort` value could not be applied (the model has no effort levels, or the agent refused it). |
 | Claude doesn't ask you, it assumes | It asks through OpenCode's `question` tool, so the agent must be allowed to use it (the injected agents are). |
 | Claude doesn't search the web | In `preset`, the `claude` agents include the **native** `WebSearch`, in case OpenCode's `websearch` isn't available. Elsewhere add `nativeTools: ["WebSearch"]` to `claudeCode`. |
 | Slow with many tools | With hundreds of tools each step can take ~1 min. Reduce the tools exposed with the agent's `permissions` ruleset. |
@@ -851,6 +860,7 @@ npm test               # tsc + node --test
   - `verify-smart-revert`;
   - `verify-interleave-fix`;
   - `verify-stream-integrity`;
+  - `verify-side-call`;
   - `verify-billing`.
 - **Run your checkout in OpenCode**: point the plugin at the repository directory,
   `"plugins": [{ "package": "/path/to/opencode-claude-code-acpbridge", "options": { "command": "claude-agent-acp" } }]`.

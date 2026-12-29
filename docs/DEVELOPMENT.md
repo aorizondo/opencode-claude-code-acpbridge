@@ -101,9 +101,15 @@ conversation**.
   - A different acp model is applied with `unstable_setSessionModel`. There is **one**
     orchestrator (one agent process) for every model of the provider; each model id is an
     `ACPModelView` over it (`factory.ts`).
-  - A call without tools (titles or summaries in programmatic use) goes to a separate
-    `:notools` session that closes after answering. Inside OpenCode the plugin sets titles
-    without a model.
+  - A **side call** (`startSide`) carries the conversation's id but is no step of it: a `/btw`
+    (`requestKind: "generate"`), a compaction its live session can't take, or, in programmatic use, a
+    call without tools (title, summary). It gets a session of its own (`oneShot`), deleted once it has
+    answered (`session/delete`; agents without it leave its transcript behind): a fork of the live or
+    registered session (`sideSource`), opened with that session's `_meta` and tools so it reads the
+    same prompt cache, which receives only what the agent hasn't seen (`knownExtent`); or a new one
+    with the request's history when there is nothing to fork. It never touches the conversation's
+    `TurnState` or its registry entry, so it needs no lock. OpenCode only reads its text: tool calls
+    and permission requests are refused. Inside OpenCode the plugin sets titles without a model.
   - A per-conversation lock (`withLock`) guards creating and reusing a session.
 - **History sync** (`history.ts`): two fingerprints of what the agent already knows.
   - `sentKeys`: the legacy per-message keys.
@@ -136,14 +142,24 @@ conversation**.
   (per-agent or per-call mode, effort, thinking, systemPromptMode and the native toggles).
 - **`applySessionConfig`**: applies the model (`unstable_setSessionModel`), the `mode`
   (`setSessionMode`) and the `effort` (`setSessionConfigOption`) **live**, without
-  recreating the session.
+  recreating the session. The agent offers the `effort` option only for the models in Claude Code's own
+  list. A session moved to one that isn't there (newer than the installed version) loses its effort, but
+  a process started with `--model`/`--effort` keeps it: unless it was opened with that very pair
+  (`asOpened`), the session is re-opened in a new process (`reopen`), context kept.
+- **Final errors** (`finalError`): usage limit, reserved model, `/restart-acp`, folder gone. An
+  `APICallError` with `x-should-retry: false`, so OpenCode doesn't retry it, and with the text in
+  `responseBody` too: that is where OpenCode ≥ 2.6 reads the message it shows.
 - **Deferred tool flow:** see §4.
 - **Usage** (`usageNow`): the context size comes from `usage_update.used`, the last request.
   `PromptResponse.usage` is the SUM over the turn and only provides the cache proportions.
 - **Compaction:**
   - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` makes Claude Code compact its own session first.
   - A compaction request from OpenCode (`requestKind`) is served in the live session
-    (`serveCompaction`).
+    (`serveCompaction`), after the turns of other models it hasn't seen. If that session is busy
+    (OpenCode compacts in the background of a turn), not live, or already full (the history comes
+    reduced to one text, without tools), it is a side call.
+  - A user turn that arrives while the live session answers a compaction takes it over (`supersede`):
+    the compaction ends with an error, and OpenCode asks again.
   - With `historyMode: "v2"`, a hidden native `/compact` follows (`nativeCompact`) and the
     checkpoint is adopted with no new session.
 - **Resources:**
@@ -258,7 +274,11 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
 
 ### `plugin/discover.ts` · `catalog.ts` · `cache.ts` · `sessions.ts` · `compat.ts`
 - `discover`: a **short-lived** ACP connection → `availableModels`, `modes`,
-  `promptCapabilities`, agent version.
+  `promptCapabilities`, agent version, and the custom agents. It runs in the location's folder (or its
+  nearest parent that exists), because the project's agents are looked up from there. OpenCode lists a
+  location's models once every plugin has set up, and each session without a project is a new location,
+  so the setup waits for it only when something was never known: expired entries are used at once and
+  refreshed in the background, and `listingState` gives one entry to all the folders that add nothing.
 - `catalog`:
   - model metadata from `~/.cache/opencode/models.json` (or models.dev);
   - effort `variants` (low, medium, high, xhigh, max);
@@ -335,7 +355,9 @@ travels:
   - with `smartRevert` (default on), the session is forked back to the point before the
     reverted message (`resumeSessionAt`, from the transcript checkpoint), with no replay;
   - if that isn't possible, a new session with a bounded replay.
-- **Compaction:** served in the live session (see `serveCompaction`). With `historyMode: "v2"`
+- **Side question** (`/btw`): a fork of the session, live or registered, deleted once it has answered
+  (`startSide`).
+- **Compaction:** served in the live session (see `serveCompaction`), or in a fork while it is busy. With `historyMode: "v2"`
   the resulting `<conversation-checkpoint>` is adopted without a new session.
 - **Any other divergence:** a new session with a bounded replay.
 
@@ -350,8 +372,8 @@ Per-agent options travel like this:
 
 The effort chosen as a **model variant** (`acp/default#high`) lands in the same place, through
 the variant's `settings`. An explicit `effort` of the agent wins (request > model defaults).
-`effort` only applies when the model exposes levels in `session/configOptions`; otherwise
-it's a non-fatal warning.
+`effort` is applied live only when the model exposes levels in `session/configOptions`; otherwise the
+session is re-opened with it (see `applySessionConfig`), and if that fails it's a non-fatal warning.
 
 ### Permission bridge (native tools)
 When the agent uses a **native** Claude Code tool that OpenCode can't run for it (Skill,
@@ -449,6 +471,7 @@ against the real `claude-agent-acp`; `VERIFY_MODEL=haiku` makes them cheaper.
 | `verify-interleave-fix.mjs` | another model's turns in between are caught up |
 | `verify-stream-integrity.mjs` | tool calls, reasoning block, text not cut |
 | `verify-smart-revert.mjs` | a revert forks the session instead of replaying (`ACP_RECORD` decisions) |
+| `verify-side-call.mjs` | a `/btw` during a tool and during an answer: it knows the conversation, the turn finishes whole, and nothing is left of it |
 | `verify-billing.mjs` | every native feature keeps usage on the **subscription** |
 | `spike-permission-bridge.mjs` | the permission bridge end to end (approved creates the file, denied doesn't) |
 | `check-install.mjs` | `npm pack` + install like OpenCode, then load the plugin and provider |
@@ -466,7 +489,7 @@ for await (const p of streamText({ model, prompt: "say ok", providerOptions: { a
 **Inspecting what the provider sends:** set `ACP_RECORD=<dir>`. Each conversation gets a JSONL
 file with:
 - the prompt OpenCode sent, with large payloads cut;
-- the decision taken (`new` / `reuse` / `continuation` / `smart-revert` / `shadow-diff`…);
+- the decision taken (`new` / `reuse` / `continuation` / `side` / `smart-revert` / `shadow-diff`…);
 - the blocks that actually went to the agent.
 
 Cost note: a real prompt counts against your subscription. Inspection spikes (discovery,
