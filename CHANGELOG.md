@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.20.2] — 2026-12-29
+
 ### Fixed
 
 - **What other plugins change in the history was taken for a revert.** With a plan note that changes at
