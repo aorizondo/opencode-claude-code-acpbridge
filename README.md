@@ -307,7 +307,7 @@ the provider.
 | `pairModels` | `boolean` | — | `true` | In `preset`: reserve the provider's models for the `claude` / `claude-plan` agents, and those agents for the provider's models ([details](#models-are-paired-with-the-claude-code-agents)). `false` lets any agent use any model. Outside `preset` pairing is always off. |
 | `memoryAccess` | `boolean` | — | `claudeCode.autoMemory` (off) | While Claude Code's auto memory is on (`claudeCode.autoMemory: true`), let it read and write that memory (`<configDir>/projects/<project>/memory/`, `~/.claude` by default) without an `external_directory` prompt: in `preset` the Claude Code agents, otherwise requests whose session last ran on the provider. A deny you configure for that path still wins. `false` asks as before. |
 | `claudeAgents` | `boolean` | — | `true` | Register your own Claude Code agents as OpenCode subagents ([details](#your-claude-code-agents)). `false`: none. |
-| `contextWindows` | `boolean \| Record<string, number>` | — | `true` | Announce each model's **real** context window instead of models.dev's figure: the one Claude Code reports at the end of every turn (`result.modelUsage[].contextWindow`, forwarded by the agent as `usage_update.size`). Kept in `~/.acp-model-provider/context-windows.json` and applied with a model reload, so OpenCode compacts and shows usage against it. Until a model has run once, the catalogue figure applies. An object sets windows by hand (`{ "sonnet": 400000 }`, wins over the reported one); `false` keeps the catalogue figures. Only applies when the plugin registers the provider itself (`command` set), not with a manually declared provider. |
+| `contextWindows` | `boolean \| Record<string, number>` | — | `true` | Announce each model's **real** context window instead of models.dev's figure: the one Claude Code reports at the end of every turn (`result.modelUsage[].contextWindow`, forwarded by the agent as `usage_update.size`). Kept in `~/.acp-model-provider/context-windows.json` and applied with a model reload, so OpenCode compacts and shows usage against it. Until a model has run once, the catalogue figure applies (which OpenCode 2.6 caps at 432k for Claude models). An object sets windows by hand (`{ "sonnet": 400000 }`, wins over the reported one); `false` keeps the catalogue figures. Only applies when the plugin registers the provider itself (`command` set), not with a manually declared provider. |
 | `followModelSwitch` | `boolean` | — | `true` | Claude Code can leave a session's model by itself: its safeguards decline a request and it goes on with a fallback (Sonnet 5.6 → Sonnet 5) for the rest of the session, even in the middle of a turn. OpenCode's session is moved to the model that really runs, so the picker, the prompt's *Your Model*, the costs, the context window and the next start match it. Pick the old model again to go back to it. Nothing is moved when you picked another model meanwhile, when OpenCode doesn't list the fallback, or with `claudeCode.model`. `false` leaves OpenCode's model alone; the session still stays on the fallback until you ask for a third model. Only applies when the plugin registers the provider itself (`command` set). |
 | `titleFromModel` | `boolean` | — | `false` | Let the model title sessions. By default the plugin titles them from the first user message, with no model call. |
 | `npm` | `string` | — | auto | Package spec the provider is loaded from. Only needed in unusual setups. |
@@ -448,8 +448,8 @@ as usual, as a variant of the `acp/…` model.
 
 The agents you defined for Claude Code are also OpenCode **subagents**, in every `systemPromptMode`:
 `~/.claude/agents/*.md` (or `<configDir>/agents/`), `.claude/agents/*.md` in the project (from the
-session's folder up to the root of its git repository; a linked worktree whose root has none gets the main
-checkout's), and the `agents/` folder of each plugin installed for your config (listed in
+session's folder up to the root of its git repository, or up to your home when there is no repository; a
+linked worktree whose root has none gets the main checkout's), and the `agents/` folder of each plugin installed for your config (listed in
 `<configDir>/plugins/installed_plugins.json`; the project's installs count only in that project). The agent
 lists the agents it can load, and the plugin reads each one's file:
 
@@ -687,9 +687,10 @@ model in the same conversation, in both directions, and carry on.
 - **Compaction.** Claude compacts its own session before OpenCode would (`autoCompactPct`). If
   OpenCode compacts anyway, the summary is asked of the **live session**, with a warm cache,
   not of a new session holding the whole history. While a turn is running (OpenCode also compacts in
-  the background) it is asked of a fork, and the turn goes on. With `historyMode: "v2"`, the session also
-  compacts natively and **adopts** OpenCode's checkpoint, or catches up on another model's
-  checkpoint, without a new session.
+  the background, and between two steps of a turn) it is asked of a fork, and the turn goes on. With
+  `historyMode: "v2"`, the session also compacts natively and **adopts** OpenCode's checkpoint, or
+  catches up on another model's checkpoint, without a new session. When it couldn't compact (a fork
+  wrote the summary, or its `/compact` failed), a new session starts from the checkpoint.
 - **Reverting** forks the session just before the reverted message (`smartRevert`). Claude
   "forgets" the undone part, with no replay and the prefix still cached. When there's no fork
   point (e.g. after restarting the process), a new session is created. A full replay is

@@ -18,6 +18,12 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 - **A compaction in the background of a turn stopped that turn.** Same cause. With the session busy, a
   fork answers it; with no live session, a fork of the registered one, instead of adding the request to
   the conversation as a turn.
+- **A long turn could compact again and again.** A compaction between two steps of a turn was taken for the
+  turn's next step: the summary was written inside the running session, which stayed as big as it was, so
+  OpenCode compacted again a step later, or the turn ended with no answer. A fork writes it now, and the
+  turn goes on in a new session that starts from the checkpoint (`historyMode: "v2"`).
+- **A checkpoint written by another model could be skipped** by a session that had just compacted itself,
+  and Claude never learnt what had happened there.
 - **A compaction's summary lacked what other models had done** since Claude's last turn.
 - **Effort on models your Claude Code doesn't list yet** (Opus 5.6 on Claude Code 2.1.352). The agent
   offers no effort for them, so a session that changed to one ran at Claude Code's own (`medium` instead
@@ -28,8 +34,13 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
   agents or plugin settings of their own now share one list, and an expired list is used at once and
   refreshed in the background.
 - **A project's own Claude Code agents were not offered.** They were asked for in the server's folder, not
-  the project's. Their files are looked up as Claude Code does: from the session's folder up to the root of
-  the repository, or in the main checkout for a linked worktree whose root has none.
+  the project's. Their files are looked up as Claude Code does: from the session's folder (its real path, when
+  it is reached through a link) up to the root of the repository, or in the main checkout for a linked
+  worktree whose root has none.
+- **Undoing a message in a folder reached through a link** replayed the whole conversation in a new session.
+  Claude Code files its transcripts under the folder's real path, where they are looked for now.
+- **A model stayed capped at 432k until the next start.** OpenCode 2.6 caps Claude models by itself, and the
+  first window Claude Code reported was not announced when it matched the catalogue's figure (1M).
 - **A session whose folder was deleted** kept retrying for 85 s and then showed the agent's raw error. It
   fails at once and says which folder is missing.
 - **OpenCode 2.6 didn't show the text of the bridge's errors** (usage limit, `/restart-acp`, reserved

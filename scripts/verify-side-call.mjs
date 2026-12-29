@@ -1,9 +1,10 @@
-// Verifies with the real agent that a side call (`/btw`, OpenCode's `session.generate`) is answered
-// in a fork of the conversation's Claude Code session, whatever that session is doing:
-//   1) while its turn waits for a tool of OpenCode's, and
-//   2) while it is writing its answer:
+// Verifies with the real agent that a side call (`/btw`, OpenCode's `session.generate`, or a compaction)
+// is answered in a fork of the conversation's Claude Code session, whatever that session is doing:
+//   1) while its turn waits for a tool of OpenCode's,
+//   2) when that tool has returned and OpenCode compacts before the turn's next step, and
+//   3) while it is writing its answer:
 //      the fork knows the conversation, reads its prompt cache and runs nothing; the turn goes on.
-//   3) Afterwards the conversation's session never saw the questions, and no copy of it is left.
+//   4) Afterwards the conversation's session never saw the questions, and no copy of it is left.
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -65,6 +66,9 @@ try {
 
   const h2 = [...h1, asst({ type: "tool-call", toolCallId: call?.toolCallId, toolName: "lookup", input: { key: "a" } }),
     { role: "tool", content: [{ type: "tool-result", toolCallId: call?.toolCallId, toolName: "lookup", output: { type: "text", value: "VALUE-7" } }] }];
+  const c = await run("compaction", [...h2, user("SIDEQUESTION: summarize the conversation above so another agent can go on with it, with every tool result word for word. Call no tools.")]);
+  show("compaction before the turn's next step", c);
+  checks.push(["compaction between two steps: knows what the tool returned", c.text.includes("VALUE-7") && !c.calls.length]);
   const t2 = await run("primary", h2);
   show("turn 1, with the tool's result", t2);
   checks.push(["the waiting turn got its result", t2.text.includes("VALUE-7")]);
@@ -89,6 +93,6 @@ try {
 }
 console.log("");
 for (const [name, ok] of checks) console.log(`${ok ? "OK  " : "FAIL"} ${name}`);
-const pass = checks.length === 7 && checks.every(([, ok]) => ok);
+const pass = checks.length === 8 && checks.every(([, ok]) => ok);
 console.log(`\n${pass ? "PASS" : "FAIL"}`);
 process.exit(pass ? 0 : 1);

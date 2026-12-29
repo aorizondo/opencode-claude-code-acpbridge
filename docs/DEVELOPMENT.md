@@ -106,8 +106,10 @@ conversation**.
     call without tools (title, summary). It gets a session of its own (`oneShot`), deleted once it has
     answered (`session/delete`; agents without it leave its transcript behind): a fork of the live or
     registered session (`sideSource`), opened with that session's `_meta` and tools so it reads the
-    same prompt cache, which receives only what the agent hasn't seen (`knownExtent`); or a new one
-    with the request's history when there is nothing to fork. It never touches the conversation's
+    same prompt cache, which receives only what the agent hasn't seen (`knownExtent`), and the calls the
+    session is waiting for next to the results they already have (`waitingBlocks`: a fork taken in the
+    middle of a step doesn't know them); or a new one with the request's history when there is nothing
+    to fork. It never touches the conversation's
     `TurnState` or its registry entry, so it needs no lock. OpenCode only reads its text: tool calls
     and permission requests are refused. Inside OpenCode the plugin sets titles without a model.
   - A per-conversation lock (`withLock`) guards creating and reusing a session.
@@ -156,12 +158,16 @@ conversation**.
   - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` makes Claude Code compact its own session first.
   - A compaction request from OpenCode (`requestKind`) is served in the live session
     (`serveCompaction`), after the turns of other models it hasn't seen. If that session is busy
-    (OpenCode compacts in the background of a turn), not live, or already full (the history comes
-    reduced to one text, without tools), it is a side call.
+    (OpenCode compacts in the background of a turn, and between two steps, when the request already
+    carries the finished tool's result and must not be taken for the turn's continuation), not live, or
+    already full (the history comes reduced to one text, without tools), it is a side call.
   - A user turn that arrives while the live session answers a compaction takes it over (`supersede`):
-    the compaction ends with an error, and OpenCode asks again.
+    the compaction ends with an error, and OpenCode asks again. A turn overtaken by another one ends for
+    good (`finalError`): asked again, it would stop its successor.
   - With `historyMode: "v2"`, a hidden native `/compact` follows (`nativeCompact`) and the
-    checkpoint is adopted with no new session.
+    checkpoint is adopted with no new session. A session that didn't compact (`uncompacted`: a fork wrote
+    the summary, or the `/compact` failed or timed out) is as big as before, so OpenCode would compact
+    again at the next step: it is dropped, and a new one starts from the checkpoint.
 - **Resources:**
   - `session/close` (through `extMethod`) when a session is dropped;
   - idle sweep (`sweepIdle`) with per-session and per-subagent TTLs;
@@ -274,9 +280,9 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
 
 ### `plugin/discover.ts` · `catalog.ts` · `cache.ts` · `sessions.ts` · `compat.ts`
 - `discover`: a **short-lived** ACP connection → `availableModels`, `modes`,
-  `promptCapabilities`, agent version, and the custom agents. It runs in the location's folder (or its
-  nearest parent that exists), because the project's agents are looked up from there. OpenCode lists a
-  location's models once every plugin has set up, and each session without a project is a new location,
+  `promptCapabilities`, agent version, and the custom agents. It runs in the location's folder
+  (`workingDirectory`: its real path, or its nearest parent that exists), because the project's agents are
+  looked up from there. OpenCode lists a location's models once every plugin has set up, and each session without a project is a new location,
   so the setup waits for it only when something was never known: expired entries are used at once and
   refreshed in the background, and `listingState` gives one entry to all the folders that add nothing.
 - `catalog`:
@@ -358,7 +364,8 @@ travels:
 - **Side question** (`/btw`): a fork of the session, live or registered, deleted once it has answered
   (`startSide`).
 - **Compaction:** served in the live session (see `serveCompaction`), or in a fork while it is busy. With `historyMode: "v2"`
-  the resulting `<conversation-checkpoint>` is adopted without a new session.
+  the resulting `<conversation-checkpoint>` is adopted without a new session, unless the live one is still
+  as big as it was (`uncompacted`).
 - **Any other divergence:** a new session with a bounded replay.
 
 ### Mode and effort per agent
@@ -471,7 +478,7 @@ against the real `claude-agent-acp`; `VERIFY_MODEL=haiku` makes them cheaper.
 | `verify-interleave-fix.mjs` | another model's turns in between are caught up |
 | `verify-stream-integrity.mjs` | tool calls, reasoning block, text not cut |
 | `verify-smart-revert.mjs` | a revert forks the session instead of replaying (`ACP_RECORD` decisions) |
-| `verify-side-call.mjs` | a `/btw` during a tool and during an answer: it knows the conversation, the turn finishes whole, and nothing is left of it |
+| `verify-side-call.mjs` | a `/btw` during a tool and during an answer, and a compaction between two steps: they know the conversation, the turn finishes whole, and nothing is left of them |
 | `verify-billing.mjs` | every native feature keeps usage on the **subscription** |
 | `spike-permission-bridge.mjs` | the permission bridge end to end (approved creates the file, denied doesn't) |
 | `check-install.mjs` | `npm pack` + install like OpenCode, then load the plugin and provider |
