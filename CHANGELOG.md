@@ -22,8 +22,11 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
   turn's next step: the summary was written inside the running session, which stayed as big as it was, so
   OpenCode compacted again a step later, or the turn ended with no answer. A fork writes it now, and the
   turn goes on in a new session that starts from the checkpoint (`historyMode: "v2"`).
-- **A checkpoint written by another model could be skipped** by a session that had just compacted itself,
-  and Claude never learnt what had happened there.
+- **Claude could miss messages after a compaction** (`historyMode: "v2"`). A session that had compacted
+  together with OpenCode skipped OpenCode's checkpoint, but the last messages are only there (a message of
+  yours interrupted by the compaction), and it may be a later one, of another model. It always reads it now.
+- **A compaction that failed compacted the session after the next turn**, although OpenCode had compacted
+  nothing.
 - **A compaction's summary lacked what other models had done** since Claude's last turn.
 - **Effort on models your Claude Code doesn't list yet** (Opus 5.6 on Claude Code 2.1.352). The agent
   offers no effort for them, so a session that changed to one ran at Claude Code's own (`medium` instead

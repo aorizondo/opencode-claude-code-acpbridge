@@ -688,9 +688,10 @@ model in the same conversation, in both directions, and carry on.
   OpenCode compacts anyway, the summary is asked of the **live session**, with a warm cache,
   not of a new session holding the whole history. While a turn is running (OpenCode also compacts in
   the background, and between two steps of a turn) it is asked of a fork, and the turn goes on. With
-  `historyMode: "v2"`, the session also compacts natively and **adopts** OpenCode's checkpoint, or
-  catches up on another model's checkpoint, without a new session. When it couldn't compact (a fork
-  wrote the summary, or its `/compact` failed), a new session starts from the checkpoint.
+  `historyMode: "v2"`, the session also compacts natively and goes on with OpenCode's checkpoint
+  (which is also how it catches up when another model was compacted), without a new session. When it
+  couldn't compact (a fork wrote the summary, or its `/compact` failed), a new session starts from the
+  checkpoint.
 - **Reverting** forks the session just before the reverted message (`smartRevert`). Claude
   "forgets" the undone part, with no replay and the prefix still cached. When there's no fork
   point (e.g. after restarting the process), a new session is created. A full replay is

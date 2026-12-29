@@ -164,10 +164,12 @@ conversation**.
   - A user turn that arrives while the live session answers a compaction takes it over (`supersede`):
     the compaction ends with an error, and OpenCode asks again. A turn overtaken by another one ends for
     good (`finalError`): asked again, it would stop its successor.
-  - With `historyMode: "v2"`, a hidden native `/compact` follows (`nativeCompact`) and the
-    checkpoint is adopted with no new session. A session that didn't compact (`uncompacted`: a fork wrote
-    the summary, or the `/compact` failed or timed out) is as big as before, so OpenCode would compact
-    again at the next step: it is dropped, and a new one starts from the checkpoint.
+  - With `historyMode: "v2"`, a hidden native `/compact` follows (`nativeCompact`) and the session is
+    kept and told OpenCode's checkpoint (`CHECKPOINT_NOTE`), its own summary included: the last messages
+    are only there (OpenCode leaves them out of what it asks to summarize), and another model may have
+    run, and been compacted, since. A session that didn't compact (`uncompacted`: a fork wrote the
+    summary, or the `/compact` failed or timed out) is as big as before, so OpenCode would compact again
+    at the next step: it is dropped, and a new one starts from the checkpoint.
 - **Resources:**
   - `session/close` (through `extMethod`) when a session is dropped;
   - idle sweep (`sweepIdle`) with per-session and per-subagent TTLs;
@@ -364,8 +366,8 @@ travels:
 - **Side question** (`/btw`): a fork of the session, live or registered, deleted once it has answered
   (`startSide`).
 - **Compaction:** served in the live session (see `serveCompaction`), or in a fork while it is busy. With `historyMode: "v2"`
-  the resulting `<conversation-checkpoint>` is adopted without a new session, unless the live one is still
-  as big as it was (`uncompacted`).
+  the resulting `<conversation-checkpoint>` goes to the same session, unless it is still as big as it was
+  (`uncompacted`).
 - **Any other divergence:** a new session with a bounded replay.
 
 ### Mode and effort per agent
