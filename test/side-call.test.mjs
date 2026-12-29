@@ -13,7 +13,10 @@ const SYS = sys("You are the build agent.");
 const V2 = { claudeCode: { historyMode: "v2" } };
 const REPLACE = { systemPromptMode: "replace", claudeCode: { historyMode: "v2" } };
 const SUMMARY_REQ = "You MUST summarize the conversation above into a structured summary.";
-const CKPT = "<conversation-checkpoint>\nResumen: hay que leer x.\n</conversation-checkpoint>";
+/** How OpenCode opens the history after a compaction whose summary was `text`; `recent`: the messages it kept word for word. */
+const checkpoint = (text, recent) => `<conversation-checkpoint>\nThe following is a summary and serialized record […].\n\n<summary>\n${text}\n</summary>${
+  recent ? `\n\n<recent-context>\n${recent}\n</recent-context>` : ""}\n</conversation-checkpoint>`;
+const CKPT = checkpoint("Resumen: hay que leer x.");
 const within = (p, ms, what) => Promise.race([p, new Promise((_, r) => setTimeout(() => r(new Error(`timeout: ${what}`)), ms))]);
 
 /** What the plugin's hook adds to a call from the registry. */
@@ -581,21 +584,88 @@ test("…and when the /compact that follows OpenCode's compaction fails or takes
   }
 });
 
-test("another model's checkpoint reaches a session that had compacted itself before", async () => {
-  const s = setup({ claudeCode: { historyMode: "v2", autoCompactPct: 50 } });
+test("another model's checkpoint reaches a session that had compacted before, by itself or with OpenCode", async () => {
+  for (const how of ["by itself", "with OpenCode"]) {
+    const session = `ses_sc36_${how.length}`;
+    const s = setup({ claudeCode: { historyMode: "v2", autoCompactPct: 50 } });
+    try {
+      const t1 = await start(s, [SYS, user("uno")], session);
+      if (how === "by itself") await s.agent.usage(t1.sid, 600, 1000);
+      await reply(s, t1.sid, t1.r, "R1");
+      if (how === "with OpenCode") {
+        const k = run(s.model, compaction([SYS, user("uno"), asst("R1")], session));
+        await s.agent.next("prompt", (e) => /MUST summarize/.test(e.text));
+        await reply(s, t1.sid, k, "RESUMEN");
+      }
+      await s.agent.next("prompt", (e) => e.text === "/compact");
+      s.agent.endTurn(t1.sid);
+      await sleep(20);
+      // The user went on with another model, whose session OpenCode compacted, and comes back.
+      const r2 = run(s.model, main([SYS, user(CKPT), user("dos")], session));
+      const p = await s.agent.next("prompt");
+      assert.equal(p.sessionId, t1.sid);
+      assert.match(p.text, /Resumen[\s\S]*dos$/, `compacted ${how}, the session knows nothing of what that summary tells`);
+      await reply(s, t1.sid, r2, "R2");
+    } finally { s.done(); }
+  }
+});
+
+test("the messages OpenCode keeps out of the summary reach the session that wrote it", async () => {
+  const s = setup(V2);
   try {
-    const t1 = await start(s, [SYS, user("uno")], "ses_sc36");
-    await s.agent.usage(t1.sid, 600, 1000);
+    const t1 = await start(s, [SYS, user("uno")], "ses_sc40");
     await reply(s, t1.sid, t1.r, "R1");
+    // The user writes "dos" and OpenCode compacts first: its request leaves "dos" out, the checkpoint has it.
+    const k = run(s.model, compaction([SYS, user("uno"), asst("R1")], "ses_sc40"));
+    await s.agent.next("prompt", (e) => /MUST summarize/.test(e.text));
+    await reply(s, t1.sid, k, "RESUMEN");
     await s.agent.next("prompt", (e) => e.text === "/compact");
     s.agent.endTurn(t1.sid);
     await sleep(20);
-    // The user went on with another model, whose session OpenCode compacted, and comes back.
-    const r2 = run(s.model, main([SYS, user(CKPT), user("dos")], "ses_sc36"));
+    // The user interrupts there and writes again.
+    const r2 = run(s.model, main([SYS, user(checkpoint("RESUMEN", "[Assistant]: R1\n\n[User]: dos")), user("tres")], "ses_sc40"));
     const p = await s.agent.next("prompt");
     assert.equal(p.sessionId, t1.sid);
-    assert.match(p.text, /Resumen[\s\S]*dos$/, "the session knows nothing of what the summary tells");
+    assert.match(p.text, /\[User\]: dos[\s\S]*tres$/);
     await reply(s, t1.sid, r2, "R2");
+  } finally { s.done(); }
+});
+
+test("a compaction OpenCode gave up on doesn't count against the next one", async () => {
+  const s = setup(V2);
+  try {
+    const t = await toolStep(s, "ses_sc38");
+    await summarizedAside(s, run(s.model, compaction(t.hist, "ses_sc38")));
+    const r2 = run(s.model, main(t.hist, "ses_sc38")); // on with the old history
+    await within(t.pending, 2000, "tool result");
+    await reply(s, t.sid, r2, "leído");
+    const k = run(s.model, compaction([...t.hist, asst("leído")], "ses_sc38"));
+    assert.equal((await s.agent.next("prompt", (e) => /MUST summarize/.test(e.text))).sessionId, t.sid, "idle: the live session answers");
+    await reply(s, t.sid, k, "RESUMEN");
+    await s.agent.next("prompt", (e) => e.text === "/compact"); // still running when the user writes
+    const r3 = run(s.model, main([SYS, user(checkpoint("RESUMEN")), user("dos")], "ses_sc38"));
+    assert.equal(await s.agent.none("newSession", 150), null, "it is compacting too: worth the wait");
+    s.agent.endTurn(t.sid);
+    const p = await s.agent.next("prompt", (e) => /dos/.test(e.text));
+    assert.equal(p.sessionId, t.sid);
+    await reply(s, t.sid, r3, "R3");
+  } finally { s.done(); }
+});
+
+test("a compaction that fails doesn't compact the session after a later turn", async () => {
+  const s = setup(V2);
+  try {
+    const t1 = await start(s, [SYS, user("uno")], "ses_sc39");
+    await reply(s, t1.sid, t1.r, "R1");
+    const hist = [SYS, user("uno"), asst("R1")];
+    const k = run(s.model, compaction(hist, "ses_sc39"));
+    await s.agent.next("prompt", (e) => /MUST summarize/.test(e.text));
+    s.agent.failTurn(t1.sid, "overloaded");
+    assert.ok((await within(k.done, 2000, "the failed compaction")).some((p) => p.type === "error"));
+    const r2 = run(s.model, main([...hist, user("dos")], "ses_sc39"));
+    const p2 = await s.agent.next("prompt", (e) => /dos/.test(e.text));
+    await reply(s, p2.sessionId, r2, "R2");
+    assert.equal(await s.agent.none("prompt", 150), null, "OpenCode compacted nothing");
   } finally { s.done(); }
 });
 

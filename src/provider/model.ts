@@ -14,7 +14,7 @@
 //  - Turns of ANOTHER model in between are caught up, labelled as such. A different
 //    agent or tool set keeps the session; another creation profile forks it; another
 //    acp model is a set_model. Only a genuine divergence (revert, compaction) starts
-//    over — and even those can fork back (`smartRevert`) or be adopted (`v2`).
+//    over — and even those can fork back (`smartRevert`) or be caught up on (`v2`).
 //
 // Tool flow: when the agent calls an MCP tool, the host fires onToolCall → we
 // emit a `tool-call` with the REAL OpenCode tool name, finish `tool-calls`, and
@@ -102,10 +102,11 @@ const NATIVE_RESULT_CHARS = 2000;
 const COMPACT_WAIT_MS = 600_000;
 /** How often the compaction progress line is refreshed on the waiting turn's stream. */
 const COMPACT_PROGRESS_MS = 15_000;
-/** Lead-in when another model's compaction summary is caught up into this session. */
+/** Lead-in when OpenCode's checkpoint is caught up into this session, whoever summarized it: the last
+ *  messages were not in what OpenCode asked to summarize, and another model may have run meanwhile. */
 const CHECKPOINT_NOTE =
-  "<context_update>\n(The conversation continued in OpenCode with another model and was then compacted. " +
-  "OpenCode's checkpoint follows: it summarizes everything, including what happened after your last turn. " +
+  "<context_update>\n(OpenCode compacted this conversation. Its checkpoint follows: a summary of everything and the " +
+  "last messages, which may tell what happened after your last turn, also with another model. " +
   "Keep what you remember; use it to catch up on what you did not see.)\n</context_update>";
 /** Session updates only a turn that actually runs produces (not the command/config
  *  notices an agent sends on its own). */
@@ -324,9 +325,6 @@ interface TurnState {
   hidden: boolean;
   /** A context-only replay turn is running (split replay): tool calls are refused. */
   priming?: boolean;
-  /** The session compacted itself in step with OpenCode: the next history, which starts
-   *  at OpenCode's checkpoint, is adopted instead of starting over. */
-  adoptCheckpoint: boolean;
   /** OpenCode's latest compaction left this session as big as it was (summarized in a fork, or the
    *  native `/compact` that follows didn't work): its checkpoint opens a new one. */
   uncompacted?: boolean;
@@ -374,7 +372,6 @@ function newState(
     checkpoints: [],
     compacting: null,
     hidden: false,
-    adoptCheckpoint: false,
     afterTurn: null,
     lastActive: Date.now(),
     ...init,
@@ -785,8 +782,8 @@ export function restartError(): APICallError {
 /** The agent refused to open the session in its folder: it was deleted (a removed worktree) while
  *  OpenCode had it open, and trying again doesn't bring it back. */
 function folderError(err: unknown): APICallError | undefined {
-  // Up to the end of its line or the error's data (`errorText` puts it after the message).
-  const folder = errorText(err).match(/`cwd` (?:does not exist|is not a directory)[^:]*: (.+?)(?= \{"|\n|$)/)?.[1];
+  // The agent's own sentence: `errorText` would add the error's data to the folder's name.
+  const folder = String((err as any)?.message ?? err).match(/`cwd` (?:does not exist|is not a directory)[^:]*: (.+)/)?.[1];
   if (!folder) return undefined;
   return finalError(400, `Claude Code: this session's folder is not there any more (${folder}). Create it again or move the session to another folder, then send your message again.`, err);
 }
@@ -1125,7 +1122,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const newCheckpoint = checkpoint && mode === "v2" && t?.convKey !== convKey;
     if (t && t.convKey !== convKey && !newCheckpoint) {
       // key reused for another conversation (or compacted, outside v2)
-      if (checkpoint && mode !== "legacy") this.decide(options, { decision: "shadow-checkpoint", session: t.sessionId, adopt: t.adoptCheckpoint });
+      if (checkpoint && mode !== "legacy") this.decide(options, { decision: "shadow-checkpoint", session: t.sessionId });
       droppedId = t.sessionId;
       droppedClose = this.endTurn(t);
       t = undefined;
@@ -1176,19 +1173,14 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           dbg(`tools changed (${tools.length}) — refreshed in place, session kept${fetched ? "" : runtime ? " — agent did not re-fetch in time" : " — no runtime connected"}`);
         }
         let cls = this.classify(t, hist, keys, ctrl, options);
-        // v2: OpenCode's checkpoint replaced the history. Keep the session: either it
-        // compacted itself in step (adopt — only what follows the checkpoint is new), or
-        // another model ran meanwhile (its summary is what the agent hasn't seen).
+        // v2: OpenCode's checkpoint replaced the history. Keep the session, and tell it the checkpoint.
         let lead: any[] = [];
         if (cls.kind !== "append" && newCheckpoint) {
-          const adopt = t.adoptCheckpoint && hist.length > 1;
-          this.decide(options, { decision: "checkpoint-keep", session: t.sessionId, adopt });
-          cls = { kind: "append", fromIndex: adopt ? 1 : 0 };
-          if (!adopt) lead = [{ type: "text", text: CHECKPOINT_NOTE }];
+          this.decide(options, { decision: "checkpoint-keep", session: t.sessionId });
+          cls = { kind: "append", fromIndex: 0 };
+          lead = [{ type: "text", text: CHECKPOINT_NOTE }];
           t.convKey = convKey;
         }
-        // Good for the very next history only: a later checkpoint tells what this session didn't see.
-        t.adoptCheckpoint = false;
         // smartRevert: the user rewound to a message that opened a turn of this session →
         // fork the session at Claude's state right before it. Nothing is replayed and the
         // shared prefix stays cached; anything unexpected falls back to a new session.
@@ -1850,7 +1842,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   /** Answer OpenCode's compaction request inside the live session (it already holds
    *  the conversation and its cache): only the summary instruction is sent, after any turn
    *  of another model the agent hasn't seen (the summary would lack it). In v2 the
-   *  session then compacts itself natively, so the checkpoint can be adopted next turn.
+   *  session then compacts itself natively, and goes on with OpenCode's checkpoint.
    *  Returns false when the session is busy (V2 can compact mid tool loop). */
   private async serveCompaction(
     t: TurnState, controller: StreamController, options: LanguageModelV3CallOptions, ref: TurnRef, mode: string,
@@ -1866,6 +1858,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.doneResp = null;
     t.lastActive = Date.now();
     t.summarizing = true;
+    t.uncompacted = false; // left by one OpenCode gave up on: the /compact that follows this one decides
     this.decide(options, { decision: "compaction-live", session: t.sessionId, mode });
     t.afterTurn = mode === "v2" ? () => this.nativeCompact(t, true) : null;
     if (this.cancelledBeforePrompt(ref, t)) return true;
@@ -1892,11 +1885,11 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.nativeCompact(t);
   }
 
-  /** Native `/compact` of the live session, output hidden. `inStep`: OpenCode has just compacted
-   *  the conversation too, so its checkpoint tells the session nothing new. */
+  /** Native `/compact` of the live session, output hidden. `inStep`: it follows OpenCode's own
+   *  compaction (see `uncompacted`). */
   private nativeCompact(t: TurnState, inStep = false) {
     t.hidden = true;
-    const gen = ++t.gen;
+    t.gen++;
     const done = this.conn
       .prompt({ sessionId: t.sessionId, prompt: [{ type: "text", text: "/compact" }] })
       .then(
@@ -1909,9 +1902,6 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           }
           // The agent's own compaction: the summary replaces what it held of the instructions.
           this.forgetSystem(t);
-          if (!inStep) return;
-          t.uncompacted = false;
-          if (gen === t.gen) t.adoptCheckpoint = true;
         },
         (e: any) => {
           note(`native /compact of ${t.sessionId} failed (${errorText(e)}) — the session is re-opened on the next turn`);
@@ -2275,6 +2265,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     } else {
       t.resync = true;
     }
+    t.afterTurn = null; // a compaction that failed: OpenCode compacted nothing
     dbg(`prompt error: ${errorText(err)}`);
     // Failed while OpenCode runs a step (the stream is closed between a tool-call and its
     // continuation): kept for the continuation, which would otherwise wait forever.
