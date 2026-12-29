@@ -2,11 +2,12 @@
 //   FAKE_CUSTOM_AGENTS  JSON array of {name, description?}: offered as the `agent` config option, but only
 //                       when the session's `settingSources` (from `_meta.claudeCode.options`) include `user` or
 //                       `project`, as claude-agent-acp does (omitted when none are offered).
+//   FAKE_CWD_LOG        file to append each session's `cwd` to, one per line.
 //   FAKE_META_OUT       file to write the session's `_meta.claudeCode.options` (settingSources, settings) to.
 //   FAKE_ENV_OUT        file to write the environment this process was spawned with to:
 //                       { CLAUDE_CONFIG_DIR, CLAUDE_CODE_THINKING_DISPLAY } (null when unset).
 import { createInterface } from "node:readline";
-import { writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const custom = JSON.parse(process.env.FAKE_CUSTOM_AGENTS || "[]");
@@ -31,6 +32,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (msg.method === "session/new") {
+    if (process.env.FAKE_CWD_LOG) appendFileSync(process.env.FAKE_CWD_LOG, `${msg.params?.cwd}\n`);
     if (process.env.FAKE_ENV_OUT) {
       writeFileSync(process.env.FAKE_ENV_OUT, JSON.stringify({
         CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR ?? null,

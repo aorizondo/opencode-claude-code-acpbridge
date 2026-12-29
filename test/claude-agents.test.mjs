@@ -150,6 +150,62 @@ test("listing state: a new agents directory changes the stamp (so a new agent sh
   assert.notEqual(listingState(configDir, cwd, ["user"]).stamp, listingState(configDir, cwd, ["user", "project"]).stamp, "sources are part of it");
 });
 
+test("project agents: from the folder up to the repository's root, the nearest first", () => {
+  const outer = freshDir("walk");
+  const configDir = freshDir("walk-config");
+  const repo = join(outer, "repo");
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  const cwd = join(repo, "packages", "app");
+  mkdirSync(cwd, { recursive: true });
+  write(join(outer, ".claude", "agents", "outside.md"), "o");
+  const top = write(join(repo, ".claude", "agents", "same.md"), "top");
+  const near = write(join(repo, "packages", ".claude", "agents", "same.md"), "near");
+  assert.deepEqual(agentFiles({ configDir, cwd, sources: ["project", "user"] }), [near, top]);
+});
+
+test("project agents: a linked worktree that brings none gets the main checkout's; a submodule doesn't", () => {
+  const top = freshDir("wt");
+  const [main, worktree, submodule] = ["main", "worktree", "main/lib"].map((d) => join(top, d));
+  const files = (cwd) => agentFiles({ configDir: freshDir("wt-config"), cwd, sources: ["project"] });
+  write(join(main, ".git", "worktrees", "worktree", "commondir"), "../..\n");
+  write(join(worktree, ".git"), `gitdir: ${join(main, ".git", "worktrees", "worktree")}\n`);
+  mkdirSync(join(main, ".git", "modules", "lib"), { recursive: true });
+  write(join(submodule, ".git"), "gitdir: ../.git/modules/lib\n");
+  const inMain = write(join(main, ".claude", "agents", "a.md"), "a");
+  const inFolder = write(join(worktree, "sub", ".claude", "agents", "b.md"), "b");
+  assert.deepEqual(files(main), [inMain]);
+  assert.deepEqual(files(join(worktree, "sub")), [inFolder, inMain]);
+  assert.deepEqual(files(submodule), []);
+  const own = write(join(worktree, ".claude", "agents", "a.md"), "a");
+  assert.deepEqual(files(worktree), [own], "its own copy is enough");
+});
+
+test("the home directory's .claude is the user's, never a project's; folders with nothing of their own share the listing", () => {
+  const home = freshDir("home");
+  const user = write(join(home, ".claude", "agents", "u.md"), "u");
+  const [a, b, project] = ["scratch/1", "scratch/2", "project/sub"].map((d) => join(home, d));
+  for (const d of [a, b, project]) mkdirSync(d, { recursive: true });
+  const sources = ["project", "user"];
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    assert.deepEqual(agentFiles({ configDir: join(home, ".claude"), cwd: a, sources }), [user], "once");
+    assert.deepEqual(agentFiles({ configDir: freshDir("own-config"), cwd: a, sources }), [], "not with a config dir of its own");
+
+    const stamp = (cwd) => listingState(join(home, ".claude"), cwd, sources).stamp;
+    assert.equal(stamp(a), stamp(b));
+    assert.equal(stamp(a), stamp(home));
+    const settings = (content) => write(join(home, "project", ".claude", "settings.json"), JSON.stringify(content));
+    settings({ permissions: { allow: ["Bash(ls)"] } });
+    assert.equal(stamp(project), stamp(a), "settings that have no say in the agents");
+    settings({ enabledPlugins: { "tool@market": false } });
+    assert.notEqual(stamp(project), stamp(a), "a project can turn a plugin off, and its agents with it");
+    assert.equal(stamp(project), stamp(join(home, "project")), "the same project, from any folder of it");
+  } finally {
+    process.env.HOME = saved;
+  }
+});
+
 test("matching: a user name by frontmatter name, else basename; the first file wins; the frontmatter description wins", () => {
   const a = write(join(root, "m1", "first.md"), "---\nname: diagnosis-analyst\ndescription: From file\n---\nFirst prompt\n");
   const b = write(join(root, "m2", "diagnosis-analyst.md"), "Second prompt\n");

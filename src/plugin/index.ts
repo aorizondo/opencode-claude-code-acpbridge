@@ -15,7 +15,7 @@ import { selectImport, renderImportList, buildTranscript, renderImported, import
 import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
 import { publishAgentRules } from "./bridge-rules.js";
 import { claudeAgentDefs, exclusiveMode, pairTarget, subagentDecision, isProviderModel, refString, type ModelRef, type PairingState } from "./pairing.js";
-import { agentFiles, listingState, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
+import { agentFiles, listingState, nearestDirectory, resolveClaudeAgents, type ClaudeAgentDef, type ListedAgent } from "./claude-agents.js";
 import { buildClaudeCodeOptions, claudeConfigDirOf, listingSources } from "../acp/claude-config.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
 import { contextWindowListeners, liveOrchestrators, modelSwitchListeners, type ModelSwitch } from "../provider/model.js";
@@ -33,10 +33,9 @@ const DISCOVERY_TTL = 60 * 60 * 1000; // 1h
  *  en paralelo, la segunda reutiliza la promesa en vez de correr check+add en carrera. */
 const providerRegisterInflight = new Map<string, Promise<unknown>>();
 
-/** Descubrimiento en vuelo por modelKey / listingKey: con muchas instancias del plugin
+/** Descubrimiento en vuelo por modelKey + listingKey: con muchas instancias del plugin
  *  cargando a la vez, comparten un solo spawn en vez de lanzar una tormenta de agentes. */
 const discoveryInflight = new Map<string, Promise<DiscoveredAgent>>();
-const listingInflight = new Map<string, Promise<ListedAgent[]>>();
 /** Wait after a learned window before reloading the models (several sessions finish at once). */
 const WINDOWS_RELOAD_MS = 2_000;
 
@@ -298,8 +297,8 @@ export const ACPPlugin = Plugin.define({
         const claudeExecutable = opts.claudeExecutable ?? process.env.CLAUDE_CODE_EXECUTABLE ?? detectClaudeExecutable();
         const discOpts = { ...providerOptions(opts), command, claudeExecutable };
         // Models, modes and caps do not depend on the project: one cache slot for them. The custom agents
-        // do (the project's `.claude/agents`): their listing is cached per project, and re-run when the
-        // inputs' mtimes change (see listingState).
+        // may (the project's `.claude/agents`): their listing is cached per set of inputs, and re-run when
+        // the inputs' mtimes change (see listingState).
         const claudeCtrl = opts.claudeCode ?? {};
         const listCustomAgents = opts.claudeAgents !== false;
         // The project's directory: the server process may have been started anywhere.
@@ -316,11 +315,11 @@ export const ACPPlugin = Plugin.define({
         const listingKey = listing ? hash(JSON.stringify({ c: command, a: opts.args, ce: claudeExecutable, s: listing.stamp, v: 3 })) : undefined;
         let discovered = readCacheKeyed<DiscoveredAgent>("discovery.json", DISCOVERY_TTL, modelKey);
         let listed: ListedAgent[] | null = listingKey ? readCacheEntry<ListedAgent[]>("custom-agents.json", DISCOVERY_TTL, listingKey) : [];
-        if (discovered) dbg("discovery from cache");
-        // One discovery for every instance (single flight); each caches what it serves.
+        // One discovery for every instance that would get the same answer (single flight). It runs in the
+        // project's folder: that is where the agent looks for the project's own agents.
         const discoverNow = async (): Promise<{ models: DiscoveredAgent; agents: ListedAgent[] }> => {
-          const fresh = await singleFlight(discoveryInflight, modelKey, () =>
-            discoverAgent({ ...discOpts, listCustomAgents } as any));
+          const fresh = await singleFlight(discoveryInflight, `${modelKey}\0${listingKey ?? ""}`, () =>
+            discoverAgent({ ...discOpts, cwd: nearestDirectory(cwd), listCustomAgents } as any));
           const { customAgents: _listed, ...models } = fresh;
           writeCache("discovery.json", models, modelKey);
           const agents = fresh.customAgents ?? [];
@@ -330,40 +329,30 @@ export const ACPPlugin = Plugin.define({
         // A discovery spawns the agent (seconds), and OpenCode lists a location's models only once every
         // plugin has set up: an expired entry is still the last known agent, so the provider registers
         // with it now and the refreshed one is the next start's.
-        if (!discovered) {
-          const stale = readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey);
-          if (stale) {
-            discovered = stale;
-            if (listed === null && listingKey) listed = readCacheEntryStale<ListedAgent[]>("custom-agents.json", listingKey);
+        if (discovered && listed) dbg("discovery from cache");
+        else {
+          const known = discovered ?? readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey);
+          const knownAgents = listed ?? (listingKey ? readCacheEntryStale<ListedAgent[]>("custom-agents.json", listingKey) : null);
+          const refresh = discoverNow();
+          if (known && knownAgents) {
             dbg("discovery from an expired cache — refreshing it in the background");
-            const ids = (m?: DiscoveredAgent | null) => (m?.models ?? []).map((x) => x.id).join(",");
-            void discoverNow().then(
+            [discovered, listed] = [known, knownAgents];
+            const ids = (m: DiscoveredAgent) => (m.models ?? []).map((x) => x.id).join(",");
+            void refresh.then(
               (fresh) => {
-                if (ids(fresh.models) !== ids(stale)) log.note(`agent models changed (${ids(fresh.models) || "none"}): OpenCode lists them from the next start`);
+                if (ids(fresh.models) !== ids(known)) log.note(`agent models changed (${ids(fresh.models) || "none"}): OpenCode lists them from the next start`);
               },
               (e) => dbg(`background discovery failed: ${e instanceof Error ? e.message : String(e)}`),
             );
-          }
-        }
-        if (!discovered) {
-          try {
-            const fresh = await discoverNow();
-            discovered = fresh.models;
-            listed = fresh.agents;
-          } catch (e) {
-            // Discovery failed: keep the provider with the last known models even if expired.
-            discovered = readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey);
-            if (listed === null && listingKey) listed = readCacheEntryStale<ListedAgent[]>("custom-agents.json", listingKey);
-            dbg(`discovery failed${discovered ? " — using stale cache" : ""}: ${e instanceof Error ? e.message : String(e)}`);
-          }
-        } else if (listingKey !== undefined && listed === null) {
-          try {
-            listed = await singleFlight(listingInflight, listingKey, async () =>
-              (await discoverAgent({ ...discOpts, listCustomAgents } as any)).customAgents ?? []);
-            writeCacheEntry("custom-agents.json", listingKey, listed);
-          } catch (e) {
-            listed = readCacheEntryStale<ListedAgent[]>("custom-agents.json", listingKey);
-            dbg(`custom agents listing failed: ${e instanceof Error ? e.message : String(e)}`);
+          } else {
+            try {
+              const fresh = await refresh;
+              [discovered, listed] = [fresh.models, fresh.agents];
+            } catch (e) {
+              // Discovery failed: keep the provider with the last known models even if expired.
+              [discovered, listed] = [known, knownAgents];
+              dbg(`discovery failed${known ? " — using stale cache" : ""}: ${e instanceof Error ? e.message : String(e)}`);
+            }
           }
         }
         if (listed === null) listed = [];

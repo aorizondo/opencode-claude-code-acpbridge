@@ -2,7 +2,7 @@
 // and stale-cache fallback when discovery fails so the provider still registers models.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,7 +22,7 @@ function hash(s) {
   return (h >>> 0).toString(36);
 }
 
-function setupPlugin({ options = {}, env = {}, added = [], model, session }) {
+function setupPlugin({ options = {}, env = {}, added = [], model, session, location, agents = [] }) {
   const disposable = () => ({ dispose: async () => {} });
   const store = new Map([["build", { id: "build", name: "build", permissions: [], mode: "primary" }]]);
   const editorFor = {
@@ -37,9 +37,10 @@ function setupPlugin({ options = {}, env = {}, added = [], model, session }) {
   };
   const ctx = {
     options: { ...options, env },
+    ...(location ? { location: { directory: location } } : {}),
     app: { version: "2.0.99" },
     provider: { transform: async (fn) => fn({ get: () => undefined, add(entry) { added.push(entry); } }) },
-    agent: { transform: async (fn) => fn(editorFor) },
+    agent: { transform: async (fn) => { await fn(editorFor); agents.splice(0, agents.length, ...store.keys()); } },
     ...(model ? { model } : {}),
     session: {
       hook: async () => disposable(),
@@ -316,4 +317,84 @@ test("discovery: an expired cache registers at once and is refreshed in the back
   } finally {
     await cleanup();
   }
+});
+
+/** A discovery agent that logs the folder of each of its sessions, and is slow to start while `slow()` says so. */
+function loggedAgent(customAgents = [{ name: "helper" }]) {
+  const n = seq++;
+  const configDir = join(root, `config-${n}`);
+  mkdirSync(join(configDir, "agents"), { recursive: true });
+  writeFileSync(join(configDir, "agents", "helper.md"), "You help.\n");
+  const [log, slowFile, script] = [join(root, `cwds-${n}.log`), join(root, `slow-${n}`), join(root, `agent-${n}.mjs`)];
+  writeFileSync(script, [
+    `import { existsSync } from "node:fs";`,
+    `if (existsSync(process.env.SLOW_FILE)) await new Promise((r) => setTimeout(r, 1500));`,
+    `await import(process.env.REAL_FAKE);`,
+  ].join("\n"));
+  return {
+    options: { command: process.execPath, args: [script], claudeExecutable: "/bin/true", claudeCode: { configDir } },
+    env: { FAKE_CWD_LOG: log, SLOW_FILE: slowFile, REAL_FAKE: pathToFileURL(FAKE).href, FAKE_CUSTOM_AGENTS: JSON.stringify(customAgents) },
+    folders: () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []),
+    slow: (on) => (on ? writeFileSync(slowFile, "") : rmSync(slowFile, { force: true })),
+  };
+}
+/** Sets the plugin up for a location, notes what it registered, and disposes it. */
+async function load(agent, location) {
+  const [added, agents, started] = [[], [], Date.now()];
+  const cleanup = await setupPlugin({ options: agent.options, env: agent.env, location, added, agents });
+  const elapsed = Date.now() - started;
+  await cleanup();
+  return { elapsed, agents, models: (added[0]?.models ?? []).map((m) => String(m.id)) };
+}
+const folder = (...parts) => { const dir = join(root, `loc-${seq++}`, ...parts); mkdirSync(dir, { recursive: true }); return dir; };
+
+test("sessions without a project: a new folder does not launch the agent again", async () => {
+  const agent = loggedAgent();
+  await load(agent, folder());
+  assert.equal(agent.folders().length, 1);
+  // OpenCode makes a folder for each session without a project (`<data>/scratch/<uuid>`).
+  agent.slow(true);
+  const { elapsed, agents } = await load(agent, folder("scratch", "814a4747-edff-445b-9066-ec94a31e7ad7"));
+  assert.ok(elapsed < 1200, `its models waited for the agent (${elapsed} ms)`);
+  assert.ok(agents.includes("helper"), "with the user's agents all the same");
+  assert.equal(agent.folders().length, 1, "one launch for both");
+});
+
+test("the agents are listed in the location's own folder, not where the server was started", async () => {
+  const agent = loggedAgent([{ name: "helper" }, { name: "reviewer" }]);
+  const repo = folder();
+  mkdirSync(join(repo, ".git"));
+  mkdirSync(join(repo, ".claude", "agents"), { recursive: true });
+  writeFileSync(join(repo, ".claude", "agents", "reviewer.md"), "You review.\n");
+  const { agents } = await load(agent, repo);
+  assert.deepEqual(agent.folders(), [repo]);
+  assert.ok(agents.includes("reviewer"), `the project's agent is registered: ${agents}`);
+  // Claude Code looks for them from the session's folder up to the repository's root.
+  mkdirSync(join(repo, "packages", "app"), { recursive: true });
+  const nested = await load(agent, join(repo, "packages", "app"));
+  assert.ok(nested.agents.includes("reviewer"), "from a folder inside it too");
+});
+
+test("a location whose folder is gone still gets its models", async () => {
+  const agent = loggedAgent();
+  const { models } = await load(agent, join(root, "deleted"));
+  assert.ok(models.length);
+  assert.deepEqual(agent.folders(), [root], "discovered from the nearest folder that is there");
+});
+
+test("an expired listing of the agents registers at once and is refreshed in the background", async () => {
+  const agent = loggedAgent();
+  const dir = folder();
+  await load(agent, dir);
+  const file = join(homedir(), ".acp-model-provider", "custom-agents.json");
+  const cache = JSON.parse(readFileSync(file, "utf8"));
+  const expired = Date.now() - 2 * 60 * 60 * 1000; // TTL is 1h; the models' own entry is still good
+  for (const entry of Object.values(cache.entries)) entry.ts = expired;
+  writeFileSync(file, JSON.stringify(cache));
+  agent.slow(true);
+  const { elapsed, agents } = await load(agent, dir);
+  assert.ok(elapsed < 1200, `setup waited for the agent (${elapsed} ms)`);
+  assert.ok(agents.includes("helper"), "registered with the last known agents");
+  for (let i = 0; i < 200 && agent.folders().length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(agent.folders().length, 2, "and listed again");
 });

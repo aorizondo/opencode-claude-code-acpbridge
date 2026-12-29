@@ -2,8 +2,9 @@
 // (discovery, the session's `agent` config option): the user's and the project's by file name, and the
 // plugins' as `plugin:agent`. This module finds the file behind each listed name, in the config dir the
 // agent itself uses, and reads its frontmatter and body.
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 
 /** An agent name the ACP agent lists, with the description it gives (if any). */
 export interface ListedAgent {
@@ -146,17 +147,54 @@ function entryKind(entry: { isDirectory(): boolean; isFile(): boolean; isSymboli
 export interface AgentSearch {
   /** Claude Code's config dir (see `claudeConfigDirOf`). */
   configDir: string;
-  /** The working directory the discovery ran in (project agents live in `<cwd>/.claude/agents`). */
+  /** The working directory the discovery ran in: project agents live in its `.claude/agents` and its parents'. */
   cwd: string;
   /** The setting sources the agent is given (`user`, `project`, `local`). */
   sources: ReadonlyArray<string>;
+}
+
+/** `dir`, or its nearest parent that exists: no process starts in a folder that is gone (a removed
+ *  worktree, a path of another machine), and a parent sees the same project files. */
+export function nearestDirectory(dir: string): string {
+  let at = resolve(dir);
+  while (!isDirectory(at) && dirname(at) !== at) at = dirname(at);
+  return at;
+}
+
+/** The project's `.claude` directories as seen from `cwd`, the nearest first. Claude Code's own rule: up to the
+ *  root of the repository (all the way when there is none), never the home directory's, which is the user's. */
+function projectDirs(cwd: string): string[] {
+  const out: string[] = [];
+  const home = resolve(homedir());
+  for (let dir = resolve(cwd); dir !== home; dir = dirname(dir)) {
+    const own = join(dir, ".claude");
+    if (isDirectory(own)) out.push(own);
+    const isRoot = existsSync(join(dir, ".git"));
+    // A linked worktree whose root brings no agents gets the main checkout's.
+    const main = isRoot && !isDirectory(join(own, "agents")) ? mainCheckout(dir) : undefined;
+    if (main) out.push(join(main, ".claude"));
+    if (isRoot || dirname(dir) === dir) break;
+  }
+  return out;
+}
+
+/** The main checkout of the linked worktree rooted at `root`, undefined when it is not one: `.git` is a
+ *  directory in a main checkout, and a submodule's names no common directory. */
+function mainCheckout(root: string): string | undefined {
+  try {
+    const gitDir = resolve(root, readFileSync(join(root, ".git"), "utf8").replace(/^gitdir:/, "").trim());
+    return dirname(resolve(gitDir, readFileSync(join(gitDir, "commondir"), "utf8").trim()));
+  } catch {
+    return undefined;
+  }
 }
 
 /** The user's and the project's agent files, in Claude Code's precedence order (project, then user). A
  *  directory is searched only when its setting source is on, as the agent does. */
 export function agentFiles(search: AgentSearch): string[] {
   const files: string[] = [];
-  if (search.sources.includes("project")) files.push(...markdownFiles(join(search.cwd, ".claude", "agents")));
+  if (search.sources.includes("project"))
+    for (const dir of projectDirs(search.cwd)) files.push(...markdownFiles(join(dir, "agents")));
   if (search.sources.includes("user")) files.push(...markdownFiles(join(search.configDir, "agents")));
   return files;
 }
@@ -297,18 +335,34 @@ export function mtimeOf(path: string): number {
   }
 }
 
+/** Whether a project's `.claude` changes what is listed: agents of its own, or settings that turn plugins on or off. */
+function changesListing(dir: string): boolean {
+  const setsPlugins = (file: string) => {
+    try {
+      return readFileSync(join(dir, file), "utf8").includes('"enabledPlugins"');
+    } catch {
+      return false;
+    }
+  };
+  return isDirectory(join(dir, "agents")) || setsPlugins("settings.json") || setsPlugins("settings.local.json");
+}
+
 /**
- * What the custom-agent listing depends on, as a stamp: the config dir, the cwd, the setting sources, and the mtimes
- * of the places agents are added to (a new file changes its directory's mtime, so it shows up without waiting for
- * the cache TTL; nested directories are not watched). Also returns the installed plugins the listing resolves against.
+ * What the custom-agent listing depends on, as a stamp: the config dir, the setting sources, the plugins, whatever the
+ * project adds, and the mtimes of the places agents are added to (a new file changes its directory's mtime, so it shows
+ * up without waiting for the cache TTL; nested directories are not watched). Not the cwd as such: folders with nothing
+ * of their own get the same listing, and OpenCode makes a new one for every session without a project. Also returns the
+ * installed plugins the listing resolves against.
  */
 export function listingState(configDir: string, cwd: string, sources: ReadonlyArray<string>): { plugins: InstalledPlugin[]; stamp: string } {
   const plugins = installedPlugins(configDir, cwd);
+  const pluginDirs = plugins.map((p) => p.agentsDir);
+  const project = projectDirs(cwd).filter(changesListing);
   const paths = [
-    join(cwd, ".claude", "agents"),
+    ...project.map((dir) => join(dir, "agents")),
     join(configDir, "agents"),
     join(configDir, "plugins", "installed_plugins.json"),
-    ...plugins.map((p) => p.agentsDir),
+    ...pluginDirs,
   ];
-  return { plugins, stamp: JSON.stringify({ configDir, cwd, sources: [...sources], mtimes: paths.map(mtimeOf) }) };
+  return { plugins, stamp: JSON.stringify({ configDir, project, sources: [...sources], plugins: pluginDirs, mtimes: paths.map(mtimeOf) }) };
 }
