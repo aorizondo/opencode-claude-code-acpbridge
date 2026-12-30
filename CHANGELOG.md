@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.20.3] — 2026-12-30
+
 ### Fixed
 
 - **Opus 5.6 and Sonnet 5.6 came and went from the model list**, and a session on one of them stopped with
