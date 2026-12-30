@@ -2,7 +2,7 @@ import { Agent, Model, Plugin, Provider } from "@opencode/plugin";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
-import { discoverAgent, type DiscoveredAgent } from "./discover.js";
+import { discoverAgent, type DiscoveredAgent, type DiscoveredModel } from "./discover.js";
 import { loadAnthropicCatalog } from "./catalog.js";
 import { buildModelsInfo } from "./catalog-info.js";
 import { readCacheKeyed, readCacheEntry, readCacheKeyedStale, readCacheEntryStale, writeCache, writeCacheEntry, updateCacheEntry } from "./cache.js";
@@ -10,6 +10,7 @@ import { getLink, clearLink, listLinks, setImportedLink } from "./sessions.js";
 import { renderSessions, selectRows, type SessionRow } from "./sessions-command.js";
 import { renderRestart } from "./restart-command.js";
 import { effectiveWindows } from "./context-windows.js";
+import { KNOWN_MODELS_FILE, agentListeners, rememberModels, withKnownModels, type KnownModels } from "./known-models.js";
 import { BRIDGE_NOTICE } from "../provider/history.js";
 import { selectImport, renderImportList, buildTranscript, renderImported, importDescription } from "./session-import.js";
 import { listAgentSessions, replayAgentSession } from "./acp-sessions.js";
@@ -35,7 +36,14 @@ const providerRegisterInflight = new Map<string, Promise<unknown>>();
 
 /** Descubrimiento en vuelo por modelKey + listingKey: con muchas instancias del plugin
  *  cargando a la vez, comparten un solo spawn en vez de lanzar una tormenta de agentes. */
-const discoveryInflight = new Map<string, Promise<DiscoveredAgent>>();
+const discoveryInflight = new Map<string, Promise<{ models: DiscoveredAgent; agents: ListedAgent[] }>>();
+/** An answer's models: none if there is no answer, or it is not one. */
+const modelsOf = (agent: DiscoveredAgent | null): DiscoveredModel[] =>
+  (Array.isArray(agent?.models) ? agent.models.filter((m) => typeof m?.id === "string") : []);
+/** To compare two lists: Claude Code's answers alternate the order, and OpenCode sorts the models itself. */
+const inAnyOrder = (models: Model.Info[]) => JSON.stringify([...models].sort((a, b) => (a.id < b.id ? -1 : 1)));
+/** A model in use is noted as such once a day. */
+const NOTE_USE_MS = 24 * 60 * 60 * 1000;
 /** Wait after a learned window before reloading the models (several sessions finish at once). */
 const WINDOWS_RELOAD_MS = 2_000;
 
@@ -273,6 +281,7 @@ export const ACPPlugin = Plugin.define({
     let disposed = false;
     let stopWindows: (() => void) | undefined;
     let stopFollowing: (() => void) | undefined;
+    let stopListing: (() => void) | undefined;
     const agentOptions = new Map<string, Record<string, any>>();
     // Model ↔ agent pairing (see pairing.ts). Off with `pairModels: false`, and inert
     // until our agents are registered (a manually declared provider has none).
@@ -306,29 +315,58 @@ export const ACPPlugin = Plugin.define({
         const configDir = claudeConfigDirOf(claudeCtrl, opts.env);
         const sources = listingSources(claudeCtrl);
         // Which models the agent offers depends on the backend too (a gateway's base URL, the plugin's env).
+        const baseUrl = opts.env?.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL;
         const modelKey = hash(JSON.stringify({
           c: command, a: opts.args, cd: configDir, ce: claudeExecutable, v: 3,
-          b: opts.env?.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL,
+          b: baseUrl,
           e: isPlainObject(opts.env) && Object.keys(opts.env).length ? opts.env : undefined,
         }));
         const listing = listCustomAgents ? listingState(configDir, cwd, sources) : undefined;
         const listingKey = listing ? hash(JSON.stringify({ c: command, a: opts.args, ce: claudeExecutable, s: listing.stamp, v: 3 })) : undefined;
+        // What is learned about the account's models, whoever asks for them and how.
+        const accountKey = hash(JSON.stringify({ cd: configDir, b: baseUrl, v: 1 }));
         let discovered = readCacheKeyed<DiscoveredAgent>("discovery.json", DISCOVERY_TTL, modelKey);
+        // A model that Claude Code listed or ran lately stays although its last list leaves it out (see
+        // known-models.ts). A gateway's list is its administrator's: it is taken as it is.
+        const recall = () => (baseUrl ? null : readCacheEntryStale<KnownModels>(KNOWN_MODELS_FILE, accountKey));
+        const remember = (seen: DiscoveredModel[]) => (baseUrl ? null : updateCacheEntry<KnownModels>(KNOWN_MODELS_FILE, accountKey, (prev) => rememberModels(prev, seen)));
+        // What earlier versions left of them: the last list, and the context window of each model that ran.
+        const fromBefore = () => [
+          ...Object.keys(readCacheEntryStale<Record<string, number>>("context-windows.json", accountKey) ?? {}).map((id) => ({ id })),
+          ...modelsOf(readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey)),
+        ];
+        let knownModels = recall() ?? remember(fromBefore());
+        const onTurn = (id: string) => {
+          const known = knownModels?.[id];
+          if (known && Date.now() - known.seen > NOTE_USE_MS) knownModels = remember([{ ...known, id }]);
+        };
+        // Every answer about the agent's models, whichever open project asked for it. One without any says
+        // nothing about those in use.
+        let relist: (() => void) | undefined;
+        const onAgent = (key: string, agent: DiscoveredAgent) => {
+          if (key !== modelKey || !modelsOf(agent).length) return;
+          [discovered, knownModels] = [agent, recall()];
+          relist?.();
+        };
+        contextWindowListeners().add(onTurn);
+        agentListeners().add(onAgent);
+        stopListing = () => { contextWindowListeners().delete(onTurn); agentListeners().delete(onAgent); };
         let listed: ListedAgent[] | null = listingKey ? readCacheEntry<ListedAgent[]>("custom-agents.json", DISCOVERY_TTL, listingKey) : [];
         // One discovery for every instance that would get the same answer (single flight). It runs in the
         // project's folder: that is where the agent looks for the project's own agents.
-        const discoverNow = async (): Promise<{ models: DiscoveredAgent; agents: ListedAgent[] }> => {
-          const fresh = await singleFlight(discoveryInflight, `${modelKey}\0${listingKey ?? ""}`, () =>
-            discoverAgent({ ...discOpts, cwd, listCustomAgents } as any));
-          const { customAgents: _listed, ...models } = fresh;
+        const discoverNow = () => singleFlight(discoveryInflight, `${modelKey}\0${listingKey ?? ""}`, async () => {
+          const { customAgents: agents = [], ...models } = await discoverAgent({ ...discOpts, cwd, listCustomAgents } as any);
           writeCache("discovery.json", models, modelKey);
-          const agents = fresh.customAgents ?? [];
           if (listingKey) writeCacheEntry("custom-agents.json", listingKey, agents);
+          remember(modelsOf(models));
+          for (const tell of [...agentListeners()]) {
+            try { tell(modelKey, models); } catch (e) { dbg(`models not updated: ${e instanceof Error ? e.message : String(e)}`); }
+          }
           return { models, agents };
-        };
+        });
         // A discovery spawns the agent (seconds), and OpenCode lists a location's models only once every
         // plugin has set up: an expired entry is still the last known agent, so the provider registers
-        // with it now and the refreshed one is the next start's.
+        // with it now, and its models change when the refreshed one comes (`relist`).
         if (discovered && listed) dbg("discovery from cache");
         else {
           const known = discovered ?? readCacheKeyedStale<DiscoveredAgent>("discovery.json", modelKey);
@@ -337,10 +375,7 @@ export const ACPPlugin = Plugin.define({
           if (known && knownAgents) {
             dbg("discovery from an expired cache — refreshing it in the background");
             [discovered, listed] = [known, knownAgents];
-            const ids = (m: DiscoveredAgent) => (m.models ?? []).map((x) => x.id).join(",");
-            refresh.then((fresh) => {
-              if (ids(fresh.models) !== ids(known)) log.note(`agent models changed (${ids(fresh.models) || "none"}): OpenCode lists them from the next start`);
-            }).catch((e) => dbg(`background discovery failed: ${e instanceof Error ? e.message : String(e)}`));
+            refresh.catch((e) => dbg(`background discovery failed: ${e instanceof Error ? e.message : String(e)}`));
           } else {
             try {
               const fresh = await refresh;
@@ -356,9 +391,13 @@ export const ACPPlugin = Plugin.define({
         for (const warning of compatibilityWarnings({ opencode: ctx.app?.version, agent: discovered?.agentVersion }))
           log.note(`compat: ${warning}`);
 
-        const agentModels = discovered?.models?.length ? discovered.models : [{ id: "default", name: "Claude Code (ACP)" }];
         const catalog = await loadAnthropicCatalog();
-        const models = buildModelsInfo(agentModels, discovered?.promptCaps ?? {}, catalog, providerId);
+        const modelsNow = () => {
+          const offered = modelsOf(discovered);
+          const all = withKnownModels(offered.length ? offered : [{ id: "default", name: "Claude Code (ACP)" }], knownModels);
+          return buildModelsInfo(all, discovered?.promptCaps ?? {}, catalog, providerId);
+        };
+        let models = modelsNow();
         const npmSpec = resolveNpmSpec(opts.npm);
 
         // The provider no longer comes from `provider.<id>` in config (V2 resolves
@@ -397,21 +436,30 @@ export const ACPPlugin = Plugin.define({
         }
         await registering;
         dbg(`auto-registered provider '${providerId}' (aisdk:${npmSpec}) — models: ${models.map((m) => m.id).join(", ")}`);
+        // An answer that changes the list (this instance's refresh, or another project's) applies at once.
+        relist = () => {
+          const next = modelsNow();
+          if (disposed || inAnyOrder(next) === inAnyOrder(models)) return;
+          const [had, has] = [models, next].map((list) => list.map((m) => String(m.id)));
+          const changes = [...has.filter((id) => !had.includes(id)).map((id) => `+${id}`), ...had.filter((id) => !has.includes(id)).map((id) => `-${id}`)];
+          models = next;
+          log.note(`models of '${providerId}' changed: ${changes.join(", ") || "what an alias stands for"}`);
+          Promise.resolve(ctx.provider.reload?.()).catch((e) => dbg(`provider reload failed: ${e instanceof Error ? e.message : String(e)}`));
+        };
+        relist();
 
         // The real context window of each model (`contextWindows`, default on): the one Claude Code
         // used in this account's last finished turn on that model, not models.dev's figure (`haiku`
         // runs with 1M where models.dev says 200k). OpenCode compacts and shows usage against it.
         // Applied by a model transform; a newly learned value reloads the models.
         if (opts.contextWindows !== false && ctx.model?.transform) {
-          const ids = new Set(models.map((m) => String(m.id)));
-          const windowsKey = hash(JSON.stringify({ cd: configDir, b: opts.env?.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL, v: 1 }));
-          let learned = readCacheEntryStale<Record<string, number>>("context-windows.json", windowsKey) ?? {};
+          let learned = readCacheEntryStale<Record<string, number>>("context-windows.json", accountKey) ?? {};
           let windows = effectiveWindows(learned, opts.contextWindows);
           // What OpenCode has without the plugin's figure: a learned window equal to it needs no reload.
           // Not what the model was registered with: OpenCode caps Claude models itself (432k in 2.6.7).
           const inEffect = new Map<string, number>();
           windowsTransform = await ctx.model.transform((editor) => {
-            for (const id of ids) {
+            for (const id of models.map((m) => String(m.id))) {
               const model: any = editor.get(providerId, id);
               if (!model) continue;
               inEffect.set(id, Number(model.limit?.context) || 0);
@@ -421,11 +469,11 @@ export const ACPPlugin = Plugin.define({
           });
           let reloadTimer: ReturnType<typeof setTimeout> | undefined;
           const onWindow = (modelId: string, size: number) => {
-            if (disposed || !ids.has(modelId) || !(size > 0)) return;
+            if (disposed || !models.some((m) => String(m.id) === modelId) || !(size > 0)) return;
             // Merged into what is on disk now: every OpenCode process (and plugin instance) learns too,
             // and a stale in-memory copy must not overwrite what the others wrote.
             if (learned[modelId] !== size) {
-              learned = updateCacheEntry<Record<string, number>>("context-windows.json", windowsKey, (prev) => ({ ...(prev ?? {}), [modelId]: size }));
+              learned = updateCacheEntry<Record<string, number>>("context-windows.json", accountKey, (prev) => ({ ...(prev ?? {}), [modelId]: size }));
             }
             const next = effectiveWindows(learned, opts.contextWindows);
             const before = windows[modelId] ?? inEffect.get(modelId);
@@ -448,9 +496,8 @@ export const ACPPlugin = Plugin.define({
         // Model", the costs and the context window are that one's. Only from the model it left: one
         // picked meanwhile is the user's.
         if (opts.followModelSwitch !== false) {
-          const listed = new Map(models.map((m) => [String(m.id), m]));
           const follow = async ({ sessionID, from, to }: ModelSwitch): Promise<boolean> => {
-            const target = listed.get(to);
+            const target = models.find((m) => String(m.id) === to);
             if (disposed || !target) return false;
             const current: any = (await ctx.session.get({ sessionID: sessionID as any }))?.model;
             if (current && (String(current.providerID) !== providerId || String(current.id) !== from)) return false;
@@ -945,6 +992,7 @@ export const ACPPlugin = Plugin.define({
       closed.abort();
       stopWindows?.();
       stopFollowing?.();
+      stopListing?.();
       clearTimeout(duplicateCheck);
       for (const timer of pending.values()) clearTimeout(timer);
       pending.clear();

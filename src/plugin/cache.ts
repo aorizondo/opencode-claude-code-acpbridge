@@ -97,6 +97,11 @@ function readEntries<T>(file: string): Record<string, CacheEntry<T>> {
   }
 }
 
+/** The keys of a file of entries. */
+export function cacheKeys(name: string): string[] {
+  return Object.keys(readEntries(join(DIR, name)));
+}
+
 /** Read-modify-write of one entry under the file's lock (several OpenCode processes share these
  *  files): `fn` gets what is stored now. Returns what was written (or what `fn` produced, if the
  *  write failed). */

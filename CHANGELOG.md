@@ -8,6 +8,17 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Opus 5.6 and Sonnet 5.6 came and went from the model list**, and a session on one of them stopped with
+  `Model unavailable: acp/claude-opus-5-6`. Claude Code takes its list from Anthropic, and while the 5.6 models
+  replace the 5.5 ones the same account gets two versions of it: one has them as `claude-opus-5-6` and
+  `claude-sonnet-5-6`, the other as what `opus` and `sonnet` stand for, which Claude Code before 2.1.354 hides.
+  A model that Claude Code listed, or answered with, in the last 14 days now stays in OpenCode's list; it runs
+  the same when Claude Code leaves it out. To have them always, also update Claude Code to 2.1.354 or later.
+- **A change in the models showed only from the next start.** It now shows at once in every open project,
+  without stopping a running turn: also when `opus` starts to stand for another model.
+
 ## [0.20.2] — 2026-12-29
 
 ### Fixed

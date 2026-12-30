@@ -230,7 +230,7 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
 
 ### `plugin/index.ts` · `pairing.ts` · `bridge-rules.ts`
 - **`provider.transform`:**
-  - discovers the models, with a 1 h cache;
+  - discovers the models, with a 1 h cache, and keeps the ones known lately (`known-models.ts`);
   - builds `Model.Info[]` (`buildModelsInfo`);
   - **registers** the `acp` provider (`package: aisdk:<spec>`; `settings` = the agent config).
 
@@ -298,13 +298,20 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
     ignores `action:"*"` rules, because V2's defaults are `*: allow` and would approve every
     native tool. The default is `ask`.
 
-### `plugin/discover.ts` · `catalog.ts` · `cache.ts` · `sessions.ts` · `compat.ts`
+### `plugin/discover.ts` · `known-models.ts` · `catalog.ts` · `cache.ts` · `sessions.ts` · `compat.ts`
 - `discover`: a **short-lived** ACP connection → `availableModels`, `modes`,
   `promptCapabilities`, agent version, and the custom agents. It runs in the location's folder
   (`workingDirectory`: its real path, or its nearest parent that exists), because the project's agents are
   looked up from there. OpenCode lists a location's models once every plugin has set up, and each session without a project is a new location,
   so the setup waits for it only when something was never known: expired entries are used at once and
   refreshed in the background, and `listingState` gives one entry to all the folders that add nothing.
+  Every answer reaches all the open locations (`agentListeners`, process-global), and the ones whose
+  models it changes reload the provider.
+- `known-models`: the `claude-…` ids that Claude Code listed, or finished a turn on, in the last 14 days
+  (`known-models.json`, one entry per account). What is registered is its last list plus those:
+  `discovery.json` keeps the answer as it came. An account without an entry starts with what earlier
+  versions left: the last list, and the models with a learned context window. So `sync` empties the
+  entries instead of deleting the file.
 - `catalog`:
   - model metadata from `~/.cache/opencode/models.json` (or models.dev);
   - effort `variants` (low, medium, high, xhigh, max);

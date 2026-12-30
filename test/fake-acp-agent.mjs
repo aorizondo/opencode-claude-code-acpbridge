@@ -2,12 +2,13 @@
 //   FAKE_CUSTOM_AGENTS  JSON array of {name, description?}: offered as the `agent` config option, but only
 //                       when the session's `settingSources` (from `_meta.claudeCode.options`) include `user` or
 //                       `project`, as claude-agent-acp does (omitted when none are offered).
+//   FAKE_MODELS         JSON file with the models it offers, read per session: [{id, name?, description?}].
 //   FAKE_CWD_LOG        file to append each session's `cwd` to, one per line.
 //   FAKE_META_OUT       file to write the session's `_meta.claudeCode.options` (settingSources, settings) to.
 //   FAKE_ENV_OUT        file to write the environment this process was spawned with to:
 //                       { CLAUDE_CONFIG_DIR, CLAUDE_CODE_THINKING_DISPLAY } (null when unset).
 import { createInterface } from "node:readline";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const custom = JSON.parse(process.env.FAKE_CUSTOM_AGENTS || "[]");
@@ -58,6 +59,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           ],
         }]
       : [];
+    if (process.env.FAKE_MODELS) {
+      const models = JSON.parse(readFileSync(process.env.FAKE_MODELS, "utf8"));
+      configOptions.push({
+        id: "model", name: "Model", type: "select", currentValue: models[0]?.id,
+        options: models.map((m) => ({ value: m.id, name: m.name ?? m.id, description: m.description })),
+      });
+    }
     send({ id: msg.id, result: { sessionId: "fake-session", configOptions } });
     return;
   }

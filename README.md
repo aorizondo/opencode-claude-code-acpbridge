@@ -144,11 +144,16 @@ the plugin also adds the `claude` and `claude-plan` agents. Check from a termina
 
 - **Discovery is cached for 1 hour** in `~/.acp-model-provider/`. Only the very first start pays
   the 3–5 s it takes to start the agent: once the cache expires, the provider registers at once with
-  the last known models and the agent is asked again in the background (a model it added shows from
-  the next start). OpenCode lists a location's models only once every plugin has set up, so a slow
+  the last known models, the agent is asked again in the background, and what changed shows at once in
+  every open project. OpenCode lists a location's models only once every plugin has set up, so a slow
   discovery held them all back. Force a refresh
   with `npx opencode-claude-code-acpbridge sync claude-agent-acp`, which clears the discovery,
-  models.dev and custom-agents caches.
+  models.dev and custom-agents caches, and the models kept below.
+- **A model stays for 14 days after Claude Code last listed it or answered with it.** Claude Code gets its
+  list from Anthropic, and while a new model rolls out the same account can get it in one list and not in
+  the next, though it can still be used. A session on `acp/claude-opus-5-6` therefore goes on when Opus 5.6
+  becomes what `acp/opus` stands for. This is for `claude-…` ids: an alias goes when it is no longer
+  offered. A gateway's list (`ANTHROPIC_BASE_URL` in the plugin's `env` or in OpenCode's) is taken as it is.
 - **Metadata** comes from the models.dev catalogue: the fresher of OpenCode's copy
   (`~/.cache/opencode/models.json`) and the plugin's own (`~/.acp-model-provider/models-dev.json`).
   When both are over a day old they are still used, and `https://models.dev/api.json` is
@@ -179,18 +184,17 @@ The first request after that can take a few extra seconds while the package inst
 In `preset` mode, pick the **`claude`** agent in OpenCode. The `acp/…` models
 belong to those agents only: see [Models are paired with the Claude Code agents](#models-are-paired-with-the-claude-code-agents).
 
-**Models.** The list comes from **your account**, not from this package: it's whatever the
-agent reports. At the time of writing, on a Max account:
+**Models.** The list comes from **your account** and your version of Claude Code, not from this
+package: it's what the agent reports. In December 2026, on a Max account:
 
 | Model | What it is |
 | --- | --- |
 | `acp/default` | Claude Code's default, recommended model (Opus) |
-| `acp/sonnet` | Sonnet |
-| `acp/haiku` | Haiku |
-| `acp/sonnet[1m]` | Sonnet with a 1M-token context window, labelled "· extra usage": Anthropic bills the 1M window outside the subscription |
+| `acp/opus`, `acp/sonnet`, `acp/haiku`, `acp/fable` | The main model of each family. Which one that is changes with a release: its name in the picker says it |
+| `acp/claude-opus-5-6`, `acp/claude-opus-5`… | One model, whatever becomes the main one |
 
-- `opus` works through `claudeCode.model` even though discovery doesn't list it.
-- You can also use full ids such as `claude-sonnet-4-6`.
+- A model newer than your Claude Code can need an update of it (`claude update`; its `stable` channel gets
+  new versions later than `latest`).
 
 **All models and effort levels share one agent process.** The model is applied per session
 with `session/set_model` (the `model` config option on claude-agent-acp ≥ 0.99, which dropped
@@ -786,6 +790,7 @@ per turn decision.
 | `Model not found: acp/…` | OpenCode didn't load your config, or auto-registration failed. Run `opencode debug config`: it must list your document with `plugins`. With `ACP_DEBUG=1`, look for `[acp-plugin] auto-registered provider 'acp' … — models: …` at startup. For a local directory plugin with no `loading plugin` line, the root `index.js` is missing: run `npm run build`. |
 | Auto-registration adds no models | Run `npx opencode-claude-code-acpbridge sync claude-agent-acp` to see what the agent reports and to refresh the cache. If the agent can't find the `claude` binary, set `claudeExecutable`. |
 | `API Error: 400 … extra usage` | The system prompt triggered Anthropic's classifier. Use `systemPromptMode: "preset"` (the opt-out from the `pointer` default) or a Claude Code agent. Typical causes: `append`/`replace`, or an agent from another plugin with an aggressive system prompt. See [Billing](#billing-subscription-vs-extra-usage). |
+| `Model unavailable: acp/…`, or a new model isn't in the list | Claude Code doesn't list it now, and hasn't in the last 14 days. Update Claude Code if the model is newer than your version, then run `npx opencode-claude-code-acpbridge sync claude-agent-acp` to see what it reports. |
 | `Authentication required` | Claude Code isn't logged in, or the isolated config dir has no credentials. Run `claude` and log in; with `configDir: "isolated"` the provider links `~/.claude/.credentials.json` automatically. |
 | Claude says it has no `read` / doesn't use the tools | The internal MCP server must run with `node` (on the `PATH`). Override with `ACP_RUNTIME_NODE`. |
 | `Claude Code: usage limit reached …` | Your subscription limit. Switch to another model and come back later: the session is kept. |
@@ -821,7 +826,7 @@ npx opencode-claude-code-acpbridge sync claude-agent-acp
 | ✅ | **Persistent session per conversation** (prompt cache), **resume across restarts**, several conversations and subagents at once on one agent process, idle sessions closed automatically. |
 | ✅ | **Token usage**: OpenCode sees the **real** context size, including on tool steps. |
 | ✅ | **Model switching mid-session** in both directions (`acp` ↔ other providers) without losing context. |
-| ℹ️ | Which models answer depends on your account. On a Max account (June 2026): `default` (Opus), `sonnet`, `sonnet[1m]`, `haiku`, plus `opus` though it isn't listed. |
+| ℹ️ | Which models answer depends on your account and your version of Claude Code: see [First use](#first-use-agents-models-and-effort). |
 | 🔜 | `historyMode: "v2"` as the default, once validated in real use (shadow mode). |
 
 ---

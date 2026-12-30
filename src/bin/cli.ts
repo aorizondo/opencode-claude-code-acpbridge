@@ -9,6 +9,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoverAgent } from "../plugin/discover.js";
 import { loadAnthropicCatalog, buildModels } from "../plugin/catalog.js";
+import { cacheKeys, writeCacheEntry } from "../plugin/cache.js";
+import { KNOWN_MODELS_FILE } from "../plugin/known-models.js";
 import { detectClaudeExecutable } from "../provider/factory.js";
 
 const DIR = join(homedir(), ".acp-model-provider");
@@ -17,7 +19,9 @@ async function sync(command?: string): Promise<void> {
   for (const f of ["discovery.json", "models-dev.json", "custom-agents.json"]) {
     try { rmSync(join(DIR, f)); } catch { /* not present */ }
   }
-  process.stdout.write("Cleared the discovery, catalog and custom-agents caches (next OpenCode start re-discovers).\n");
+  // Emptied, account by account: one without an entry gets the models that ran there (see `fromBefore` in index.ts).
+  for (const account of new Set([...cacheKeys(KNOWN_MODELS_FILE), ...cacheKeys("context-windows.json")])) writeCacheEntry(KNOWN_MODELS_FILE, account, {});
+  process.stdout.write("Cleared the discovery, catalog and custom-agents caches, and the models kept (next OpenCode start re-discovers).\n");
 
   command = command || process.env.ACP_COMMAND;
   if (!command) {
