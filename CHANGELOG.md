@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-12-30
+
 ### Added
 
 - **A conversation keeps its thread when the Claude account changes** (`/login`, or a tool that switches
