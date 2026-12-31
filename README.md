@@ -367,6 +367,7 @@ the provider.
 | --- | --- | --- | --- |
 | `historyMode` | `"shadow"\|"v2"\|"legacy"` | `"shadow"` | How the provider tells what Claude already knows of the history ([details](#switching-models-mid-session-and-token-cost)). `"shadow"`: the classic fingerprint decides; the new one (user messages + tool-call ids) runs alongside and logs each disagreement. `"v2"`: the new one decides. It ignores OpenCode re-rendering old messages and plugins tagging text, and enables the compaction-related features. `"legacy"`: classic only. Env: `ACP_HISTORY_MODE`. |
 | `catchupResultChars` | `number` | `8000` | Characters kept from each tool result of **another model** when Claude is caught up after a model switch. |
+| `carryReasoning` | `boolean\|number` | `true` | After a change of Claude account, hands Claude the summaries of what it reasoned under the other one, which it can't use any more ([details](#switching-models-mid-session-and-token-cost)): the latest ones, up to 40,000 characters. A number sets another cap; `false` turns it off. |
 | `parallelTools` | `string[]` | `read, glob, grep, webfetch, websearch, skill, subagent` | OpenCode tools announced as read-only (`readOnlyHint`). Claude issues several at once, and OpenCode runs them in parallel in a single step. |
 | `toolBatchMs` | `number` | `40` | How long a read-only call waits for parallel siblings before the step is closed. |
 | `autoCompactPct` | `number` | `75` | Sets `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. Claude compacts its own session at 75 % of the context, before OpenCode's threshold, so OpenCode's compaction rarely runs. `0` keeps Claude Code's default. |
@@ -677,6 +678,15 @@ model in the same conversation, in both directions, and carry on.
   in a loop:
   `Claude Code: usage limit reached (resets: <when>). Switch to another model in OpenCode to
   continue; the Claude Code session is kept for when you come back.`
+- **Another Claude account** (`/login`, or a tool that switches accounts). The session goes on, but the
+  reasoning of Fable 5.2, Opus 5.6, Sonnet 5.6 and 5.5, and Haiku 5.5 only works in the account that
+  produced it: Anthropic discards it under any other, and no client can change that. Claude gets the
+  readable summaries of that reasoning instead (`carryReasoning`), once per change and also in the middle of
+  a turn, and the reasoning block says so.
+  - Back in the first account, its reasoning works again.
+  - The first request after each change reads the whole conversation without a prompt cache. Compact a long
+    one before you change.
+  - Opus 5.5, Fable 5.1 and the models before them keep their reasoning in every account.
 - **Typing while Claude works** (*steer*), or **interrupting and typing something else**, both
   work:
   - your message reaches Claude, through Claude Code's own queue or together with the pending
@@ -794,6 +804,7 @@ per turn decision.
 | `Authentication required` | Claude Code isn't logged in, or the isolated config dir has no credentials. Run `claude` and log in; with `configDir: "isolated"` the provider links `~/.claude/.credentials.json` automatically. |
 | Claude says it has no `read` / doesn't use the tools | The internal MCP server must run with `node` (on the `PATH`). Override with `ACP_RUNTIME_NODE`. |
 | `Claude Code: usage limit reached …` | Your subscription limit. Switch to another model and come back later: the session is kept. |
+| `Claude can't use thinking from another organization` | The Claude account changed, and Claude's earlier reasoning doesn't work in this one. The conversation goes on: see [Another Claude account](#switching-models-mid-session-and-token-cost). Shown inside the answer before 0.21.0. |
 | `Claude Code: this session's folder is not there any more …` | It was deleted while OpenCode had the session open (a removed worktree, for example). Create it again or move the session to another folder, then send the message again. |
 | `Claude Code: the model … is reserved for the Claude Code agents` | An `acp` model was used by another agent. Pick a Claude Code agent, or another model for that agent. See [pairing](#models-are-paired-with-the-claude-code-agents). |
 | Many `shadow-diff` lines in the log | With `historyMode: "shadow"`, each one is a turn where the new fingerprint would have decided differently. If they're all `legacy: diverged` → `anchors: append`, `"v2"` would save those replays. |

@@ -189,6 +189,12 @@ export interface ClaudeCodeControl {
   /** Characters kept of a native Task/WebSearch/Skill result in that block. Default 2000. */
   nativeActivityChars?: number;
   /**
+   * After a change of Claude account (`/login`, an account switcher), hand Claude the summaries of what it thought under
+   * the other one: the thinking of the newest models only works in the account that produced it. Default true: the latest
+   * ones, up to 40000 characters. A number sets another cap; `false` hands over nothing.
+   */
+  carryReasoning?: boolean | number;
+  /**
    * On a revert, fork the Claude Code session back to the point before the reverted
    * message (`resumeSessionAt`, located in the session transcript) instead of starting
    * a new session with a replay. Falls back to the replay when no checkpoint/fork is
@@ -295,6 +301,16 @@ export function claudeConfigDirOf(
   inherited: Record<string, string | undefined> = process.env,
 ): string {
   return resolveConfigDir(ctrl, pluginEnv, inherited) || nonEmpty(pluginEnv?.CLAUDE_CONFIG_DIR) || nonEmpty(inherited.CLAUDE_CONFIG_DIR) || join(homedir(), ".claude");
+}
+
+/** Claude Code's state file (the signed-in account, among other things): in the config dir when one is set, else in the
+ *  home, next to `~/.claude`. Same precedence as `claudeConfigDirOf`. */
+export function claudeStateFileOf(
+  ctrl: ClaudeCodeControl,
+  pluginEnv?: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined> = process.env,
+): string {
+  return join(resolveConfigDir(ctrl, pluginEnv, inherited) || nonEmpty(pluginEnv?.CLAUDE_CONFIG_DIR) || nonEmpty(inherited.CLAUDE_CONFIG_DIR) || homedir(), ".claude.json");
 }
 
 /**

@@ -39,7 +39,7 @@ import type {
   LanguageModelV3Content,
 } from "@ai-sdk/provider";
 import { McpHost, type McpToolDef } from "../acp/mcp-host.js";
-import { agentEnv, buildClaudeCodeOptions, claudeConfigDirOf, type ClaudeCodeControl } from "../acp/claude-config.js";
+import { agentEnv, buildClaudeCodeOptions, claudeConfigDirOf, claudeStateFileOf, type ClaudeCodeControl } from "../acp/claude-config.js";
 import { BASE_PROMPT, POINTER_PROMPT } from "../acp/base-prompt.js";
 import { sanitizeHarnessText, systemUpdate } from "../acp/harness.js";
 import { hostToolName, prefixToolNames } from "./tool-names.js";
@@ -52,6 +52,7 @@ import {
   pickCheckpoint, prefixHash, seenDespiteEdits, sentEnd, sharedExtent, stripInjected, systemText, verifiedCheckpoint, verifiedCheckpoints, type Checkpoint, type HistoryKind, type SentEnd,
 } from "./history.js";
 import { lastAssistantUuid, transcriptPath, userAfter } from "./transcript.js";
+import { CARRY_REASONING_CHARS, isAccountNotice, reasoningNote, signedInOrg, unreadableReasoning } from "./account.js";
 
 const log = logger("acp-orchestrator");
 const dbg = log.dbg;
@@ -339,6 +340,11 @@ interface TurnState {
   uncompacted?: boolean;
   /** The call being answered is OpenCode's compaction, not a turn (see `supersede`). */
   summarizing?: boolean;
+  /** The Claude organization it last ran under (see carriedReasoning). Undefined in one just opened: its transcript says.
+   *  Empty: another one, as Claude Code has just told. */
+  org?: string;
+  /** What was sent last took along the summaries of another account's thinking. */
+  carried?: boolean;
   /** Run once the current prompt finishes (after its `finish`). */
   afterTurn: (() => void) | null;
   /** Calls that arrived while no stream was attached (parallel subagents, a permission
@@ -1003,6 +1009,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         this.persistLink(t, t.sentKeys.length, t.sentAnchors);
         const extraBlocks = [
           ...changed.sysBlocks,
+          ...this.carriedReasoning(t),
           ...(continuation.extras.length ? this.midTurnBlocks(t, continuation.extras) : []),
         ];
         const results = continuation.results;
@@ -1260,6 +1267,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           const news = this.blocksFor(tail, live);
           const blocks = [
             ...this.contextBlocks(live, options.prompt, ctrl),
+            ...this.carriedReasoning(live),
             ...lead,
             ...(news.length ? news : this.againBlocks(hist)),
             ...this.cwdNote(live, po),
@@ -1483,6 +1491,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const news = this.blocksFor(tail, t, replayFull ? "replay" : "tail");
     const promptBlocks = [
       ...ctxBlocks,
+      ...this.carriedReasoning(t),
       ...lateBlocks,
       ...(news.length ? news : lateBlocks.length ? [GO_ON] : this.againBlocks(hist)),
       ...this.cwdNote(t, po),
@@ -1705,6 +1714,24 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return claudeConfigDirOf(this.config.claudeCode ?? {}, this.config.env);
   }
 
+  /** After a change of Claude account: the summaries of what Claude thought in this session under the other one, which it
+   *  can't read from now on (see account.ts). Once per change. */
+  private carriedReasoning(t: TurnState): any[] {
+    t.carried = false;
+    const ctrl = this.config.claudeCode ?? {};
+    const carry = ctrl.carryReasoning ?? true;
+    const max = carry === true ? CARRY_REASONING_CHARS : Number(carry); // false: 0
+    const org = max ? signedInOrg(claudeStateFileOf(ctrl, this.config.env)) : undefined;
+    if (!org || org === t.org) return [];
+    const summaries = unreadableReasoning(transcriptPath(this.claudeConfigDir(), t.cwd, t.sessionId), org, t.org !== undefined);
+    t.org = org;
+    if (!summaries.length) return [];
+    t.carried = true;
+    const text = reasoningNote(summaries, max);
+    note(`session ${t.sessionId}: the Claude account changed — handing over the summaries of its reasoning (${text.length} chars)`);
+    return [{ type: "text", text }];
+  }
+
   /** `session/fork`. Without `at`: the whole session of `sessionId`. With a checkpoint: the
    *  session the checkpoint was taken in (`at.sid`), cut right before the turn that followed it.
    *  Throws when the point can't be located (the caller falls back to a new session). */
@@ -1757,6 +1784,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       t.appliedModel = undefined;
       t.agentModel = configOption(res, "model");
       t.resync = false; // a fork is a new agent process: nothing of the old one is queued
+      t.org = undefined; // cut at a revert, it can end before the account changed
       host.onToolCall((c) => this.onToolCall(t, c));
       host.onToolCancelled((id) => this.onToolCancelled(t, id));
       this.byAcpSession.set(t.sessionId, t);
@@ -1903,7 +1931,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.afterTurn = mode === "v2" ? () => this.nativeCompact(t, true) : null;
     if (this.cancelledBeforePrompt(ref, t)) return true;
     const hist = historyOf(options.prompt);
-    this.sendPrompt(t, this.unseenBlocks(t, hist, knownExtent(t.sentAnchors, hist)));
+    this.sendPrompt(t, [...this.carriedReasoning(t), ...this.unseenBlocks(t, hist, knownExtent(t.sentAnchors, hist))]);
     return true;
   }
 
@@ -2697,7 +2725,17 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         }
         break;
       case "agent_message_chunk":
-        if (update.content?.type === "text") {
+        if (isAccountNotice(update)) {
+          // Not part of the answer: OpenCode would store it as Claude's own words.
+          this.closeBlocks(t);
+          const id = `account${++this.idSeq}`;
+          this.emit(t, { type: "reasoning-start", id });
+          this.emit(t, { type: "reasoning-delta", id, delta: "The Claude account changed: Claude can't use the reasoning it wrote under the other one"
+            + `${t.carried ? ", so it was given its summaries" : ""}. The conversation goes on; this request reads all of it again.` });
+          this.emit(t, { type: "reasoning-end", id });
+          // It can take the change in a request later than the bridge: what it thought in between is lost to it too.
+          t.org = "";
+        } else if (update.content?.type === "text") {
           if (!t.textId) { t.textId = `t${++this.idSeq}`; this.emit(t, { type: "text-start", id: t.textId }); }
           this.emit(t, { type: "text-delta", id: t.textId, delta: update.content.text });
         }

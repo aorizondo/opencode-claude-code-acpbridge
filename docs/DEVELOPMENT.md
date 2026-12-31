@@ -330,6 +330,15 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
   agent config (module-level map keyed by the resolved config): V2 builds one SDK instance per
   distinct model `settings`, and each effort variant is such a setting.
 - `env.ts`: config from environment variables.
+- `account.ts`: another Claude account under a running conversation. Claude Code drops the thinking written
+  under another organization, so `carriedReasoning` (`model.ts`) sends its summaries as text, before each
+  prompt that follows a change (`<your_earlier_thinking>`).
+  - Who is signed in comes from Claude Code's state file (`~/.claude.json`), read at every step. Claude Code's
+    own warning arrives with the answer, too late for that request.
+  - What can't be read comes from the transcript: thinking written before a `credential_org` mark of another
+    organization, back to the last compaction or the last summaries sent.
+  - Claude Code may notice the change one request later than the bridge. Its warning makes the bridge look
+    again at the next step.
 - `recorder.ts`: the `ACP_RECORD` recorder (§5).
 - `bin/cli.ts`: the `sync` command (`npx opencode-claude-code-acpbridge sync claude-agent-acp`).
 - `log.ts`: the shared logger.

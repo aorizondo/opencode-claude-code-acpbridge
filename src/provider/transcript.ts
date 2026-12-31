@@ -41,7 +41,26 @@ function growingTail<T>(file: string, scan: (lines: string[]) => T | undefined):
   }
 }
 
-function parse(line: string): any | undefined {
+/** Lines from the last one back, as raw bytes: for a search that may go through the whole file, where decoding tens of MB
+ *  to look at a few lines takes tenths of a second. */
+export function* linesBack(file: string): Generator<Buffer> {
+  const fd = openSync(file, "r");
+  try {
+    let at = fstatSync(fd).size;
+    let rest = Buffer.alloc(0); // the line the last chunk begins in the middle of
+    while (at > 0) {
+      const chunk = Buffer.alloc(Math.min(at, 1024 * 1024));
+      readSync(fd, chunk, 0, chunk.length, (at -= chunk.length));
+      const buf = Buffer.concat([chunk, rest]);
+      let end = buf.length;
+      for (let nl: number; end > 0 && (nl = buf.lastIndexOf(10, end - 1)) >= 0; end = nl) yield buf.subarray(nl + 1, end);
+      rest = buf.subarray(0, end);
+    }
+    yield rest;
+  } finally { closeSync(fd); }
+}
+
+export function parse(line: string): any | undefined {
   try { return JSON.parse(line); } catch { return undefined; }
 }
 
