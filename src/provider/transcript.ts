@@ -46,17 +46,18 @@ function growingTail<T>(file: string, scan: (lines: string[]) => T | undefined):
 export function* linesBack(file: string): Generator<Buffer> {
   const fd = openSync(file, "r");
   try {
-    let at = fstatSync(fd).size;
-    let rest = Buffer.alloc(0); // the line the last chunk begins in the middle of
-    while (at > 0) {
+    let rest: Buffer[] = []; // the line the last chunk begins in the middle of, in pieces
+    for (let at = fstatSync(fd).size; at > 0;) {
       const chunk = Buffer.alloc(Math.min(at, 1024 * 1024));
       readSync(fd, chunk, 0, chunk.length, (at -= chunk.length));
-      const buf = Buffer.concat([chunk, rest]);
-      let end = buf.length;
-      for (let nl: number; end > 0 && (nl = buf.lastIndexOf(10, end - 1)) >= 0; end = nl) yield buf.subarray(nl + 1, end);
-      rest = buf.subarray(0, end);
+      let end = chunk.length;
+      for (let nl: number; end > 0 && (nl = chunk.lastIndexOf(10, end - 1)) >= 0; end = nl) {
+        yield Buffer.concat([chunk.subarray(nl + 1, end), ...rest]);
+        rest = [];
+      }
+      rest.unshift(chunk.subarray(0, end));
     }
-    yield rest;
+    yield Buffer.concat(rest);
   } finally { closeSync(fd); }
 }
 

@@ -343,7 +343,7 @@ interface TurnState {
   /** The Claude organization it last ran under (see carriedReasoning). Undefined in one just opened: its transcript says.
    *  Empty: another one, as Claude Code has just told. */
   org?: string;
-  /** What was sent last took along the summaries of another account's thinking. */
+  /** At the last change of account it was sent the summaries of its thinking under the other one. */
   carried?: boolean;
   /** Run once the current prompt finishes (after its `finish`). */
   afterTurn: (() => void) | null;
@@ -1601,6 +1601,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       ownPrefixes: [idPrefix, ...(forked ? source!.prefixes : [])],
       ownTexts: new Set(forked ? live?.ownTexts : []),
       sentTransient: new Set(forked ? live?.sentTransient : []),
+      org: live?.org,
     });
     ref.t = t;
     host.onToolCall((c) => this.onToolCall(t, c));
@@ -1611,7 +1612,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       // In `default` mode whatever would change something asks first, and is refused.
       await this.applySessionConfig(t, { ...ctrl, mode: "default" });
       const blocks = forked
-        ? [...this.waitingBlocks(t, hist, source!.waiting), ...this.unseenBlocks(t, hist, source!.from)]
+        ? [
+          ...(po.requestKind === "compaction" ? this.carriedReasoning(t) : []), // its summary is what remains
+          ...this.waitingBlocks(t, hist, source!.waiting), ...this.unseenBlocks(t, hist, source!.from),
+        ]
         : [...this.contextBlocks(t, options.prompt, ctrl), ...this.blocksFor(hist, t, "replay")];
       this.decide(options, {
         decision: "side", request: po.requestKind ?? "no tools", session: t.sessionId,
@@ -1714,20 +1718,24 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     return claudeConfigDirOf(this.config.claudeCode ?? {}, this.config.env);
   }
 
+  /** The Claude account signed in now, unless it is the one `t` was last sent something under. */
+  private newAccount(t: TurnState): string | undefined {
+    const ctrl = this.config.claudeCode ?? {};
+    const org = (ctrl.carryReasoning ?? true) ? signedInOrg(claudeStateFileOf(ctrl, this.config.env)) : undefined;
+    return org === t.org ? undefined : org;
+  }
+
   /** After a change of Claude account: the summaries of what Claude thought in this session under the other one, which it
    *  can't read from now on (see account.ts). Once per change. */
   private carriedReasoning(t: TurnState): any[] {
-    t.carried = false;
-    const ctrl = this.config.claudeCode ?? {};
-    const carry = ctrl.carryReasoning ?? true;
-    const max = carry === true ? CARRY_REASONING_CHARS : Number(carry); // false: 0
-    const org = max ? signedInOrg(claudeStateFileOf(ctrl, this.config.env)) : undefined;
-    if (!org || org === t.org) return [];
+    const org = this.newAccount(t);
+    if (!org) return [];
     const summaries = unreadableReasoning(transcriptPath(this.claudeConfigDir(), t.cwd, t.sessionId), org, t.org !== undefined);
     t.org = org;
-    if (!summaries.length) return [];
-    t.carried = true;
-    const text = reasoningNote(summaries, max);
+    t.carried = summaries.length > 0;
+    if (!t.carried) return [];
+    const max = this.config.claudeCode?.carryReasoning ?? true;
+    const text = reasoningNote(summaries, max === true ? CARRY_REASONING_CHARS : Number(max));
     note(`session ${t.sessionId}: the Claude account changed — handing over the summaries of its reasoning (${text.length} chars)`);
     return [{ type: "text", text }];
   }
@@ -1946,6 +1954,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const used = t.contextUsed, size = t.contextSize;
     if (!pct || ctrl.selfCompact === false || !used || !size || t.compacting || t.hidden) return;
     if (used < (size * pct) / 100) return;
+    // Condensed now, what it thought under another account would be left out: it gets that with the next prompt.
+    if (this.newAccount(t)) return;
     // Didn't shrink last time: try again only once it has grown another 10 %.
     if (t.selfCompactedAt && used < t.selfCompactedAt * 1.1) return;
     t.selfCompactedAt = used;
@@ -2262,6 +2272,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     t.queuedItems = [];
     t.nativeCalls.clear();
     t.afterTurn = null; // it belonged to that turn (the native /compact after a compaction)
+    if (t.carried) t.org = ""; // did Claude Code still take the summaries in? Its transcript says
   }
 
   /** The user's turn takes over a session that is still answering another call, whose stream ends

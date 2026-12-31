@@ -335,10 +335,12 @@ It forwards `tools/list`/`tools/call` over TCP to the host (port in `ACP_TOOL_HO
   prompt that follows a change (`<your_earlier_thinking>`).
   - Who is signed in comes from Claude Code's state file (`~/.claude.json`), read at every step. Claude Code's
     own warning arrives with the answer, too late for that request.
-  - What can't be read comes from the transcript: thinking written before a `credential_org` mark of another
-    organization, back to the last compaction or the last summaries sent.
+  - What can't be read comes from the transcript: thinking written after a `credential_org` mark of another
+    organization, back to the last summaries sent or the last compaction (with the messages that one left as
+    they were, `preservedMessages`).
   - Claude Code may notice the change one request later than the bridge. Its warning makes the bridge look
-    again at the next step.
+    again at the next step, and so does an aborted turn, which may not have reached the transcript.
+  - After a change, `selfCompact` waits for them to be sent: compacted before, that thinking would be lost.
 - `recorder.ts`: the `ACP_RECORD` recorder (§5).
 - `bin/cli.ts`: the `sync` command (`npx opencode-claude-code-acpbridge sync claude-agent-acp`).
 - `log.ts`: the shared logger.

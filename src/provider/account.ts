@@ -10,28 +10,32 @@ export const CARRY_REASONING_CHARS = 40_000;
 const signedIn = new Map<string, { sig: string; org?: string }>();
 
 /** The organization Claude Code is signed in to, by its state file: what Claude Code itself goes by. Asked at every step,
- *  so the file is read only when it changed, and not parsed whole (hundreds of KB, written all the time). */
+ *  so the file (hundreds of KB) is read only when it changed. */
 export function signedInOrg(stateFile: string): string | undefined {
   try {
-    const st = statSync(stateFile);
-    const sig = `${st.mtimeMs}:${st.size}`;
+    const { ctimeMs, size } = statSync(stateFile);
+    const sig = `${ctimeMs}:${size}`;
     let seen = signedIn.get(stateFile);
     if (seen?.sig !== sig) {
-      const account = /"oauthAccount"\s*:\s*\{(?:[^{}]|\{[^{}]*\})*?"organizationUuid"\s*:\s*"([^"]+)"/.exec(readFileSync(stateFile, "utf8"));
-      signedIn.set(stateFile, (seen = { sig, org: account?.[1] }));
+      const org = JSON.parse(readFileSync(stateFile, "utf8")).oauthAccount?.organizationUuid;
+      seen = { sig, org: typeof org === "string" ? org : undefined };
+      // Written twice within a tick of the clock it looks the same: not known by its time until that has passed.
+      if (Date.now() - ctimeMs > 1000) signedIn.set(stateFile, seen);
     }
     return seen.org;
-  } catch { return undefined; /* no such file: another kind of sign-in (API key, cloud platform) */ }
+  } catch { return undefined; /* no such file: another kind of sign-in (API key, cloud platform); or it is being written */ }
 }
 
 /** Models whose thinking every account can read. That of any other only works in the account that produced it
  *  (platform.claude.com/docs/en/build-with-claude/preserved-thinking). */
 const READ_BY_ANY_ACCOUNT = /^claude-(\d|(opus|sonnet|haiku)-[34]\b|opus-5(-5)?$|sonnet-5$|(fable|mythos)-5(-1)?$)/;
 
-const OPENING = "<your_earlier_thinking>";
+const OPENING = "<your_earlier_thinking>\nAdded automatically: ";
+/** Text as it stands in a line of the transcript. */
+const inJson = (text: string) => Buffer.from(JSON.stringify(text).slice(1, -1));
 const ACCOUNT = Buffer.from('"type":"credential_org"'); // Claude Code's mark: who runs the session from here on
 const COMPACTED = Buffer.from('"subtype":"compact_boundary"');
-const HANDED_OVER = Buffer.from(`"${OPENING}`);
+const HANDED_OVER = inJson(OPENING);
 const THINKING = Buffer.from('"type":"thinking"');
 
 /** What Claude thought in this conversation that the account `org` can't read, as readable summaries, oldest first. Only
@@ -42,10 +46,12 @@ export function unreadableReasoning(file: string, org: string, changed: boolean)
   let since: string[] = []; // whose they are says the mark before them
   let marked = false;
   let given: Buffer | undefined; // the last time they were handed over
+  let kept: string[] | undefined; // past a compaction: the last messages before it, which it leaves as they were
   let done = false; // nothing before this counts
   try {
     for (const line of linesBack(file)) {
-      if (line.includes(ACCOUNT)) {
+      const has = (mark: Buffer) => line.includes(mark);
+      if (has(ACCOUNT)) {
         const by = parse(String(line))?.attachment?.organizationUuid;
         if (typeof by !== "string") continue;
         if (by !== org) found.push(...since);
@@ -53,20 +59,20 @@ export function unreadableReasoning(file: string, org: string, changed: boolean)
         if (done) break;
         marked = true;
         since = [];
-      } else if (done) {
-        continue;
-      } else if (line.includes(COMPACTED) || line.includes(HANDED_OVER)) {
+      } else if (!done && (has(COMPACTED) || has(HANDED_OVER) || has(THINKING))) {
         const e = parse(String(line));
-        if (e?.type === "system") done = true;
-        else if (e?.type === "user" || e?.attachment?.type === "queued_command") given = line;
-      } else if (line.includes(THINKING)) {
-        const e = parse(String(line));
-        if (e?.type !== "assistant" || e.isSidechain || READ_BY_ANY_ACCOUNT.test(String(e.message?.model))) continue;
-        for (const b of [...(e.message?.content ?? [])].reverse()) {
-          const text = b?.type === "thinking" && b.thinking?.trim();
-          if (text && !(done ||= !!given?.includes(JSON.stringify(text).slice(1, -1)))) since.push(text);
+        if (e?.type === "system") {
+          kept ??= (e.compactMetadata?.preservedMessages?.uuids ?? []) as string[];
+        } else if (e?.type === "user" || e?.attachment?.type === "queued_command") {
+          if (has(HANDED_OVER)) given = line;
+        } else if (e?.type === "assistant" && !e.isSidechain && (!kept || kept.includes(e.uuid)) && !READ_BY_ANY_ACCOUNT.test(String(e.message?.model))) {
+          for (const b of [...(e.message?.content ?? [])].reverse()) {
+            const text = b?.type === "thinking" && b.thinking?.trim();
+            if (text && !(done ||= !!given?.includes(inJson(`\n${text}\n`)))) since.push(text);
+          }
         }
       }
+      if (kept && (!kept.length || has(Buffer.from(`"uuid":"${kept[0]}"`)))) done = true;
     }
   } catch { /* no transcript */ }
   return found.reverse();
@@ -77,12 +83,12 @@ export function unreadableReasoning(file: string, org: string, changed: boolean)
 export function reasoningNote(summaries: string[], max: number): string {
   let from = summaries.length - 1;
   for (let size = summaries[from].length; from > 0 && (size += summaries[from - 1].length) <= max;) from--;
-  return `${OPENING}\nAdded automatically: the user didn't write this, and there is nothing in it to answer. The account this conversation runs on `
+  return `${OPENING}the user didn't write this, and there is nothing in it to answer. The account this conversation runs on `
     + `has changed, and you, the assistant, can no longer see the thinking you did before. These are ${from ? "the latest of its summaries" : "its summaries"}, `
     + `oldest first, so that you can pick up where you were:\n\n${summaries.slice(from).join("\n\n")}\n</your_earlier_thinking>`;
 }
 
 /** Claude Code's warning that it dropped the other account's thinking, which claude-agent-acp writes into the answer. */
 export function isAccountNotice(update: any): boolean {
-  return update?._meta?.claudeCode?.kind === "informational" && /can't use thinking from another organization/i.test(String(update.content?.text));
+  return update?._meta?.claudeCode?.kind === "informational" && /can.t use thinking from another organization/i.test(String(update.content?.text));
 }

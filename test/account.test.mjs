@@ -33,7 +33,7 @@ function account(claudeCode = {}, agent) {
   const dir = join(configDir, "projects", realpathSync(process.cwd()).replace(/[^a-zA-Z0-9]/g, "-"));
   mkdirSync(dir, { recursive: true });
   let n = 0;
-  const signIn = (id) => writeFileSync(join(configDir, ".claude.json"), JSON.stringify({ numStartups: ++n, projects: { "/x": {} }, oauthAccount: { accountUuid: "acc", flags: {}, organizationUuid: id } }, null, 2));
+  const signIn = (id) => writeFileSync(join(configDir, ".claude.json"), JSON.stringify({ numStartups: ++n, projects: { "/x": {} }, oauthAccount: { accountUuid: "acc", displayName: "Ana {dev", flags: {}, organizationUuid: id } }, null, 2));
   signIn(A);
   const open = () => setup({ claudeCode: { configDir, historyMode: "v2", ...claudeCode }, agent });
   return { ...open(), open, signIn, file: (sid) => join(dir, `${sid}.jsonl`) };
@@ -134,9 +134,18 @@ test("a change while a tool runs: they go with its result", async () => {
     assert.match(JSON.stringify(await pending), /código 4417/);
     const p = await s.agent.next("prompt");
     assert.match(p.text, /^<your_earlier_thinking>[\s\S]*leer x y comparar[\s\S]*<\/your_earlier_thinking>$/);
+    // Claude Code's warning can come a step later: they went along all the same
+    const more = s.agent.callTool(sid, "read", { path: "y" });
+    const [c2] = callsOf(await r2.done);
+    const r3 = run(s.model, opts([...hist, asst(call(c.toolCallId, "read", { path: "x" })), result(c.toolCallId, "read", "código 4417"),
+      asst(call(c2.toolCallId, "read", { path: "y" })), result(c2.toolCallId, "read", "nada")], { session: "ses_ac6" }));
+    await more;
+    notice(s.agent, sid);
     await s.agent.chunk(sid, "sigo");
     s.agent.endTurn(sid);
-    assert.equal(textOf(await r2.done), "sigo");
+    const parts = await r3.done;
+    assert.equal(textOf(parts), "sigo");
+    assert.match(reasoningOf(parts), /summaries/i);
   } finally { s.done(); }
 });
 
@@ -172,7 +181,8 @@ test("back and forth between accounts: only what the one signed in can't read an
     s.signIn(B);
     const two = await turn(s, hist, "ses_ac9");
     // what Claude Code keeps of it: the prompt with the summaries, then the account's mark
-    appendFileSync(s.file(two.sid), prompted(two.p) + org(B) + thought("de B, dos"));
+    appendFileSync(s.file(two.sid), prompted(two.p) + org(B) + thought("de B, dos")
+      + line({ type: "user", uuid: "u-t", message: { role: "user", content: [] }, toolUseResult: { content: [{ type: "thinking" }] } }));
     s.signIn(A);
     const h3 = [...hist, asst("ok"), user("tres")];
     const three = await turn(s, h3, "ses_ac9");
@@ -228,7 +238,7 @@ test("…and what it thought before the summaries got to it", async () => {
     const { sid, hist } = await started(s, "ses_ac20", "de A");
     // folded into the running turn one step after the change
     appendFileSync(s.file(sid), org(B) + thought("de B, sin las notas")
-      + line({ type: "attachment", uuid: "q", attachment: { type: "queued_command", prompt: [{ type: "text", text: "<your_earlier_thinking>\nde A\n</your_earlier_thinking>" }] } })
+      + line({ type: "attachment", uuid: "q", attachment: { type: "queued_command", prompt: [{ type: "text", text: "<your_earlier_thinking>\nAdded automatically: …\n\nde A\n</your_earlier_thinking>" }] } })
       + thought("de B, con ellas"));
     s.signIn(C);
     const { p } = await turn(s, hist, "ses_ac20");
@@ -280,8 +290,14 @@ test("a side question neither gets them nor uses them up", async () => {
   try {
     const { hist } = await started(s, "ses_ac12", "para la conversación");
     s.signIn(B);
-    const side = await turn(s, [...hist.slice(0, -1), user("¿qué hora es?")], "ses_ac12", { extra: { requestKind: "generate" } });
-    assert.doesNotMatch(side.p.text, NOTES);
+    const r = run(s.model, opts([...hist.slice(0, -1), user("¿qué hora es?")], { session: "ses_ac12", extra: { requestKind: "generate" } }));
+    const fork = await s.agent.next("forkSession");
+    writeFileSync(s.file(fork.sessionId), asked("uno") + org(A) + thought("para la conversación"));
+    const side = await s.agent.next("prompt");
+    assert.equal(side.sessionId, fork.sessionId);
+    assert.doesNotMatch(side.text, NOTES);
+    s.agent.endTurn(side.sessionId);
+    await r.done;
     assert.match((await turn(s, hist, "ses_ac12")).p.text, /para la conversación/);
   } finally { s.done(); }
 });
@@ -325,5 +341,115 @@ test("an account that can't be told changes nothing", async () => {
     assert.equal((await turn(s, hist, "ses_ac18")).p.text.trim(), "dos");
     s.signIn(B);
     assert.match((await turn(s, [...hist, asst("ok"), user("tres")], "ses_ac18")).p.text, /plan de A/, "read again once it is whole");
+  } finally { s.done(); }
+});
+
+test("with an agent that takes nothing while a tool runs, they ride on its result, also once", async () => {
+  const s = account({}, { promptQueueing: false });
+  try {
+    const { sid, hist } = await started(s, "ses_ac22", "de A, contado");
+    const step = async (h, path) => {
+      const r = run(s.model, opts(h, { session: "ses_ac22" }));
+      await s.agent.next("prompt");
+      const pending = s.agent.callTool(sid, "read", { path });
+      const [c] = callsOf(await r.done);
+      return { h: [...h, asst(call(c.toolCallId, "read", { path })), result(c.toolCallId, "read", "leído")], pending };
+    };
+    const finish = async (h) => {
+      const r = run(s.model, opts(h, { session: "ses_ac22" }));
+      await s.agent.chunk(sid, "ok");
+      s.agent.endTurn(sid);
+      await r.done;
+    };
+    const two = await step(hist, "x");
+    s.signIn(B);
+    await Promise.all([finish(two.h), two.pending]);
+    const content = (await two.pending).content;
+    assert.match(content.at(-1).text, /de A, contado/);
+    appendFileSync(s.file(sid), line({ type: "user", uuid: "u-r", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content }] } }) + org(B) + thought("de B, nuevo"));
+    const three = await step([...two.h, asst("ok"), user("tres")], "y");
+    s.signIn(C);
+    await Promise.all([finish(three.h), three.pending]);
+    const note = (await three.pending).content.at(-1).text;
+    assert.match(note, /de B, nuevo/);
+    assert.doesNotMatch(note, /de A, contado/, "handed over before");
+  } finally { s.done(); }
+});
+
+test("a thought is only taken for handed over when it was, whatever the messages say", async () => {
+  const s = account();
+  try {
+    const { sid, hist } = await started(s, "ses_ac23", "el plan completo", "Hecho.");
+    s.signIn(B);
+    const two = await turn(s, hist, "ses_ac23");
+    // what went along was only the latest that fitted; the user's message has the words of another
+    const blocks = [{ type: "text", text: "<your_earlier_thinking>\nAdded automatically: …\n\notra cosa\n</your_earlier_thinking>" }, { type: "text", text: "¿Está Hecho. o no?" }];
+    appendFileSync(s.file(sid), prompted({ ...two.p, blocks }) + org(B)
+      + thought('la etiqueta "<your_earlier_thinking>\nAdded automatically: así empieza') + thought("lo de B"));
+    s.signIn(C);
+    const { p } = await turn(s, [...hist, asst("ok"), user("tres")], "ses_ac23");
+    assert.match(p.text, /el plan completo\s+Hecho\.\s+la etiqueta [\s\S]*así empieza\s+lo de B/);
+  } finally { s.done(); }
+});
+
+test("a compaction leaves the last messages as they were: their thinking goes along", async () => {
+  const s = account();
+  try {
+    const { sid, hist } = await started(s, "ses_ac24", "resumido", "conservado, uno", "conservado, dos");
+    const uuids = ["not-written", "a-conservado, uno", "a-conservado, dos"]; // Claude Code can list one it never wrote
+    appendFileSync(s.file(sid), line({ type: "system", subtype: "compact_boundary", uuid: "cb", compactMetadata: {
+      trigger: "auto", preservedSegment: { headUuid: uuids[0], anchorUuid: "x", tailUuid: uuids[2] }, preservedMessages: { anchorUuid: "x", uuids, allUuids: uuids } } })
+      + asked("resumen") + thought("después"));
+    s.signIn(B);
+    const { p } = await turn(s, hist, "ses_ac24");
+    assert.match(p.text, /:\n\nconservado, uno\s+conservado, dos\s+después\s+<\/your_earlier_thinking>/);
+  } finally { s.done(); }
+});
+
+test("…so the bridge doesn't compact before Claude has got them", async () => {
+  const s = account({ autoCompactPct: 50 });
+  try {
+    const { sid, hist } = await started(s, "ses_ac25", "el plan");
+    // the account changes while the turn that fills the context runs
+    await turn(s, hist, "ses_ac25", { before: async (id) => { s.signIn(B); await s.agent.usage(id, 600, 1000); } });
+    assert.equal(await s.agent.none("prompt", 100), null, "no /compact yet");
+    const three = await turn(s, [...hist, asst("ok"), user("tres")], "ses_ac25", { write: (p) => prompted(p) + org(B), before: (id) => s.agent.usage(id, 650, 1000) });
+    assert.match(three.p.text, /el plan[\s\S]*tres$/);
+    const c = await s.agent.next("prompt");
+    assert.deepEqual([c.sessionId, c.text], [sid, "/compact"]);
+    s.agent.endTurn(sid);
+  } finally { s.done(); }
+});
+
+test("a turn cancelled before Claude Code took them in: they go with the next one", async () => {
+  const s = account();
+  try {
+    const { hist } = await started(s, "ses_ac26", "lo pensado");
+    s.signIn(B);
+    const reader = (await s.model.doStream(opts(hist, { session: "ses_ac26" }))).stream.getReader();
+    assert.match((await s.agent.next("prompt")).text, /lo pensado/);
+    await reader.cancel();
+    assert.match((await turn(s, [...hist, user("tres")], "ses_ac26")).p.text, /lo pensado/);
+  } finally { s.done(); }
+});
+
+test("OpenCode's compaction gets them also while a tool runs, when a copy of the session writes it", async () => {
+  const s = account();
+  try {
+    const { sid, hist } = await started(s, "ses_ac27", "lo averiguado");
+    const r = run(s.model, opts(hist, { session: "ses_ac27" }));
+    await s.agent.next("prompt");
+    s.agent.callTool(sid, "read", { path: "x" }).catch(() => {});
+    const [c] = callsOf(await r.done);
+    s.signIn(B);
+    const compaction = run(s.model, opts([...hist, asst(call(c.toolCallId, "read", { path: "x" })), result(c.toolCallId, "read", "código"), user("Summarize the conversation")],
+      { session: "ses_ac27", extra: { requestKind: "compaction" } }));
+    const fork = await s.agent.next("forkSession");
+    writeFileSync(s.file(fork.sessionId), asked("uno") + org(A) + thought("lo averiguado") + org(B)); // Claude Code had noticed
+    const p = await s.agent.next("prompt");
+    assert.equal(p.sessionId, fork.sessionId);
+    assert.match(p.text, /lo averiguado[\s\S]*Summarize the conversation$/);
+    s.agent.endTurn(p.sessionId);
+    await compaction.done;
   } finally { s.done(); }
 });
