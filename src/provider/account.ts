@@ -4,8 +4,8 @@
 import { readFileSync, statSync } from "node:fs";
 import { linesBack, parse } from "./transcript.js";
 
-/** Default cap of `claudeCode.carryReasoning`: about 10k tokens. */
-export const CARRY_REASONING_CHARS = 40_000;
+/** Default cap of `claudeCode.carryReasoning`, about 50k tokens: all of it, in all but the longest conversations. */
+export const CARRY_REASONING_CHARS = 200_000;
 
 const signedIn = new Map<string, { sig: string; org?: string }>();
 

@@ -191,7 +191,7 @@ export interface ClaudeCodeControl {
   /**
    * After a change of Claude account (`/login`, an account switcher), hand Claude the summaries of what it thought under
    * the other one: the thinking of the newest models only works in the account that produced it. Default true: the latest
-   * ones, up to 40000 characters. A number sets another cap; `false` hands over nothing.
+   * ones, up to 200,000 characters. A number sets another cap; `false` hands over nothing.
    */
   carryReasoning?: boolean | number;
   /**

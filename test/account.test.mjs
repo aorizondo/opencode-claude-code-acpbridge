@@ -313,7 +313,7 @@ test("OpenCode's compaction summarizes them too", async () => {
 });
 
 test("carryReasoning: how much of it, the latest first; false turns it off", async () => {
-  const long = Array.from({ length: 30 }, (_, i) => `idea ${i} ${"x".repeat(2000)}`);
+  const long = Array.from({ length: 30 }, (_, i) => `idea ${i} ${"x".repeat(10_000)}`);
   const carried = async (carryReasoning, session) => {
     const s = account(carryReasoning === undefined ? {} : { carryReasoning });
     try {
@@ -326,8 +326,8 @@ test("carryReasoning: how much of it, the latest first; false turns it off", asy
   assert.match(byDefault, /idea 29 /);
   assert.match(byDefault, /latest/, "Claude is told that it is not all");
   assert.doesNotMatch(byDefault, /idea 0 /);
-  assert.ok(byDefault.length > 30_000 && byDefault.length < 45_000, `${byDefault.length}`);
-  const few = await carried(5000, "ses_ac15");
+  assert.ok(byDefault.length > 180_000 && byDefault.length < 205_000, `${byDefault.length}`);
+  const few = await carried(25_000, "ses_ac15");
   assert.deepEqual(few.match(/idea \d+/g), ["idea 28", "idea 29"]);
   assert.match(await carried(100, "ses_ac16"), /idea 29/, "always at least the last one");
   assert.equal((await carried(false, "ses_ac17")).trim(), "dos");

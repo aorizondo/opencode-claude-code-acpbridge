@@ -13,7 +13,7 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 - **A conversation keeps its thread when the Claude account changes** (`/login`, or a tool that switches
   accounts). The reasoning of the newest models only works in the account that produced it, so Claude went on
   without any of it. It now gets the summaries of that reasoning with your next message, or with the next tool
-  result in the middle of a turn. `claudeCode.carryReasoning` sets how much (40,000 characters by default) or
+  result in the middle of a turn. `claudeCode.carryReasoning` sets how much (200,000 characters by default) or
   turns it off.
 
 ### Fixed
