@@ -8,6 +8,30 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **OpenCode's tools can be called by their bare names.** `shell` or `tools.read`, copied from a skill, a file or an
+  earlier turn, failed with "No such tool available"; Claude Code now takes them for `mcp__host__shell` and
+  `mcp__host__read`.
+
+### Fixed
+
+- **Claude got only the first 2 KB of a long result.** Claude Code keeps anything over 50,000 characters in a file, and
+  OpenCode cuts its own results just above that: every long one was lost, mostly those of `execute`. They arrive
+  whole now, which also means they count whole.
+- **Each retry left one more copy of your message in the session.** While the network was down, Claude ended up with the
+  same message ten times. A message that failed is now asked again in a session that doesn't have it.
+- **A picture returned by a tool looked like a message from you** ("The user sent a new message while you were
+  working"). It is now in the tool's result. PDFs still go in a message: a result can't carry them.
+- A failed tool was told as any other result; Claude Code now knows it failed.
+- A file inside a result that Claude can't be shown is named instead of left out.
+- A request the API never answered kept a turn waiting 4 minutes, and 10 more on the next try. It is now asked again
+  after 2. Answers begin in under 30 seconds in 999 of 1000 requests, and a long one is not cut. Set `API_TIMEOUT_MS` in
+  `env` for another limit; behind a gateway (`ANTHROPIC_BASE_URL`) nothing changes.
+- Claude Code opened the `@file`s named in a message by itself, outside OpenCode's permissions.
+- `CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_SIMPLE` and `MCP_TOOL_TIMEOUT` of the shell OpenCode was started from won over
+  the effort you picked, the login and long tools. They now count only in the plugin's `env`.
+
 ## [0.21.1] — 2026-12-31
 
 ### Fixed

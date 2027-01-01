@@ -13,6 +13,14 @@ export function hostToolName(name: string): string {
   return `mcp__${HOST_SERVER}__${name.replace(/[^A-Za-z0-9_-]/g, "_")}`;
 }
 
+/** The names Claude may still call them by: bare, as in a skill, a file or an earlier turn, or as OpenCode's code mode
+ *  has them (`tools.read`). Claude Code takes each for the tool it stands for (the SDK's `toolAliases`). */
+export function toolAliases(names: readonly string[]): Record<string, string> {
+  const aliases: Record<string, string> = {};
+  for (const name of names) if (name && !name.startsWith("mcp__")) aliases[name] = aliases[`tools.${name}`] = hostToolName(name);
+  return aliases;
+}
+
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const alternation = (list: string[]) => [...list].sort((a, b) => b.length - a.length).map(escapeRe).join("|");
 /** Fenced code blocks: examples, not instructions (split keeps them at the odd indices). */

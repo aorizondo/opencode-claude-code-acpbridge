@@ -42,7 +42,7 @@ import { McpHost, type McpToolDef } from "../acp/mcp-host.js";
 import { agentEnv, buildClaudeCodeOptions, claudeConfigDirOf, claudeStateFileOf, type ClaudeCodeControl } from "../acp/claude-config.js";
 import { BASE_PROMPT, POINTER_PROMPT } from "../acp/base-prompt.js";
 import { sanitizeHarnessText, systemUpdate } from "../acp/harness.js";
-import { hostToolName, prefixToolNames } from "./tool-names.js";
+import { hostToolName, prefixToolNames, toolAliases } from "./tool-names.js";
 import { setLink, updateUsage } from "../plugin/sessions.js";
 import { addAlwaysRule, evaluate as evaluateBridge, isCompoundCommand } from "../plugin/bridge-rules.js";
 import { DEBUG, logger } from "../log.js";
@@ -321,6 +321,9 @@ interface TurnState {
   resync: boolean;
   /** Content updates received since the latest prompt was sent (see `isStale`). */
   genEvents: number;
+  /** The session, while it is the copy a retry made (see `askedAgain`) and hasn't answered: the next try makes another
+   *  one and deletes it, or a network that is down would leave a copy of the conversation per try. */
+  retryCopy?: string;
   /** Re-open the session in place with the profile of the latest turn (`reopener`). */
   reopen: ((why: string) => Promise<boolean>) | null;
   /** The turn was aborted (stream cancelled / tool interrupted): its tail is discarded. */
@@ -444,11 +447,35 @@ const DENY = "Deny";
 /** The question of the ExitPlanMode dialog (see `askPlanApproval`). */
 const PLAN_QUESTION = "Approve the plan above?";
 
+/** What Claude Code does with a tool of the bridge. OpenCode already cuts long results, just above the 50,000 characters
+ *  from which Claude Code keeps one in a file and shows 2 KB of it: this is the most it allows. And no tool is left
+ *  for later, to be searched for first, however many there are. */
+const TOOL_META = { "anthropic/maxResultSizeChars": 500_000, "anthropic/alwaysLoad": true };
+
 /** A tool-result output that is an error (OpenCode RejectedError and the like). */
 export function isErrorToolOutput(output: any): boolean {
   const ty = output?.type;
-  return ty === "error-text" || ty === "error-json" || ty === "error";
+  return ty === "error-text" || ty === "error-json" || ty === "error" || (ty === "text" && isFailedTool(output.value));
 }
+
+/** A failed tool as OpenCode hands it to this kind of provider, which gets no error type: as text. Nothing but that exact
+ *  shape, or what a tool prints would pass for its failure. */
+function isFailedTool(text: unknown): boolean {
+  if (typeof text !== "string" || !text.startsWith('{"error":{')) return false;
+  try {
+    const { error, content, ...rest } = JSON.parse(text);
+    return typeof error?.type === "string" && typeof error.message === "string" && Array.isArray(content) && !Object.keys(rest).length;
+  } catch { return false; }
+}
+
+/** The files of a tool's result: OpenCode takes them out of it and sends them in a user message of their own, after the
+ *  results of the step. Undefined when `m` is no such message. */
+function toolFiles(m: any): any[] | undefined {
+  const [label, ...files] = m?.role === "user" && Array.isArray(m.content) ? m.content : [];
+  return label?.text === "Attached media from tool result:" && files.length && files.every((p: any) => p?.type === "file") ? files : undefined;
+}
+/** What OpenCode leaves in a result that was nothing but files. */
+const FILES_ASIDE = "Media attached in the following user message.";
 
 /** A tool-result output as plain text. */
 export function toolOutputText(output: any): string {
@@ -671,6 +698,8 @@ function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {
 /** How long a restart waits for `session/close` to reach the agent. */
 const CLOSE_WAIT_MS = 1500;
 
+/** Why a session was copied, for the note: the copy a retry makes is deleted if it fails too. */
+const RETRY = "asked again after an error";
 /** What the agent is told when a request brings nothing it doesn't have (Claude Code's own words for it). */
 const GO_ON = { type: "text", text: "Continue from where you left off." } as const;
 
@@ -1151,6 +1180,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     const edited = reopened && mode !== "legacy" && !(checkpoint && t!.uncompacted) && seenDespiteEdits(t!.sentEnd, hist) !== undefined;
     const newCheckpoint = checkpoint && mode === "v2" && reopened && !edited;
     let outgrown = false;
+    // Nothing of this conversation was ever answered: its session has only the message that failed.
+    let startOver = false;
     if (t && edited) t.convKey = convKey;
     else if (t && reopened && !newCheckpoint) {
       // key reused for another conversation (or compacted, outside v2)
@@ -1184,6 +1215,19 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           drop = "creation config changed";
         }
       }
+      // The message that failed, asked again: the session has it, unanswered, and with one more Claude would read it
+      // twice — or once per try, while the network is down. It goes back to right before that message.
+      let cut: Checkpoint | undefined;
+      const again = !drop && t.resync ? this.askedAgain(t, hist, keys, ctrl) : undefined;
+      if (again !== undefined) {
+        const cp = t.checkpoints.find((c) => c.at === again);
+        if (cp && (await this.forkInPlace(t, ctrl, tools, options.prompt, cfgKey, undefined, RETRY, cp))) cut = cp;
+        // The session's very first prompt: there is nothing before it to go back to.
+        else if (again === 0 && t.gen <= 1 && !t.resumed) {
+          drop = "asked again before any answer";
+          startOver = true;
+        }
+      }
       // The previous prompt failed agent-side: talk to a new agent process, not to the one
       // still holding that turn's leftovers (see `resync`).
       if (!drop && t.resync && !(await this.reopenInPlace(t, ctrl, tools, options.prompt, cfgKey, "recovering after an agent error"))) {
@@ -1208,9 +1252,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           }
           dbg(`tools changed (${tools.length}) — refreshed in place, session kept${fetched ? "" : runtime ? " — agent did not re-fetch in time" : " — no runtime connected"}`);
         }
-        let cls = this.classify(t, hist, keys, ctrl, options);
+        let cls = cut ? this.rewindTo(t, hist, cut) : this.classify(t, hist, keys, ctrl, options);
         // v2: OpenCode's checkpoint replaced the history. Keep the session, and tell it the checkpoint.
-        let lead: any[] = [];
+        let lead: any[] = cut?.at === 0 && checkpoint ? [{ type: "text", text: CHECKPOINT_NOTE }] : [];
         if (cls.kind !== "append" && newCheckpoint) {
           this.decide(options, { decision: "checkpoint-keep", session: t.sessionId });
           cls = { kind: "append", fromIndex: 0 };
@@ -1230,13 +1274,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
             : cur.checkpoints.find((c) => c.at === legacyAt);
           if (!cp) dbg(`smartRevert: no checkpoint for the rewind (extent ${mode === "v2" ? sharedExtent(cur.sentAnchors, hist) : legacyAt}, hist ${hist.length}, checkpoints [${cur.checkpoints.map((c) => c.at).join(",")}])`);
           if (cp && (await this.forkInPlace(t, ctrl, tools, options.prompt, cfgKey, undefined, "revert", cp))) {
-            const at = cp.at;
-            // The fork is cut before the reverted turn: its transcript has only what was there then.
-            this.forgetSystem(t, false);
-            this.markKnown(t, hist.slice(0, at));
-            t.checkpoints = t.checkpoints.filter((c) => c.at < at);
-            this.decide(options, { decision: "smart-revert", session: t.sessionId, at, uuid: cp.uuid, from: cp.sid });
-            cls = { kind: "append", fromIndex: at };
+            cls = this.rewindTo(t, hist, cp, false);
+            this.decide(options, { decision: "smart-revert", session: t.sessionId, at: cp.at, uuid: cp.uuid, from: cp.sid });
           }
         }
         if (cls.kind === "append" && cls.edited) t.checkpoints = verifiedCheckpoints(t.checkpoints, hist);
@@ -1282,6 +1321,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           this.decide(options, {
             decision: "reuse", session: live.sessionId, from: cls.fromIndex, sent: live.sentKeys.length,
             keys: keys.length, tail: tail.length, ownSkipped: rawTail.length - tail.length, chars: blocksChars(blocks),
+            ...(cut ? { again: true } : {}),
           });
           if (ctrl.smartRevert !== false) this.recordCheckpoint(live, hist, cls.fromIndex);
           this.markKnown(live, hist);
@@ -1347,7 +1387,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // resumed where it was created: its transcript lives under that directory's slug, and
     // entries from before the registry kept one were all created in the default.
     let cwd = this.sessionCwd(po);
-    if (resumeId && sameConv && (resumeLen > 0 || po.resumeImported === true)) {
+    if (resumeId && sameConv && !startOver && (resumeLen > 0 || po.resumeImported === true)) {
       const resumeCwd = typeof po.resumeCwd === "string" && po.resumeCwd ? po.resumeCwd : this.defaultCwd();
       const rewound = !held;
       if (held) resumeLen = held.len;
@@ -1824,7 +1864,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       host.onToolCancelled((id) => this.onToolCancelled(t, id));
       this.byAcpSession.set(t.sessionId, t);
       old.host.stop();
-      this.closeAcpSession(old.id);
+      this.closeAcpSession(old.id, old.id === t.retryCopy);
+      t.retryCopy = why === RETRY ? t.sessionId : undefined;
       note(`session ${old.id} → fork ${t.sessionId} (${why}, context kept) — resumable with: claude --resume ${t.sessionId}`);
       return true;
     } catch (e) {
@@ -1904,6 +1945,26 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       dbg(`re-open of ${t.sessionId} failed (${errorText(e)}) — forking instead`);
       return this.forkInPlace(t, ctrl, tools, prompt, cfgKey, undefined, why);
     }
+  }
+
+  /** OpenCode sends again the request that failed, with nothing new in it: where the message it failed on starts in `hist`
+   *  (0: it is all there is). Undefined when there is something new, or Claude had gone on with its tools since: then it
+   *  has to go on from there (see `againBlocks`). */
+  private askedAgain(t: TurnState, hist: any[], keys: string[], ctrl: ClaudeCodeControl): number | undefined {
+    const { kind, fromIndex } = this.classify(t, hist, keys, ctrl);
+    if (kind !== "append" || fromIndex < hist.length) return undefined;
+    let at = hist.length;
+    while (at > 0 && hist[at - 1].role === "user") at--;
+    // A cut by entry would leave out the results right before the message (see `forkSessionAt`).
+    return at === hist.length || (hist[at - 1]?.role === "tool" && !this.forkByCursor) ? undefined : at;
+  }
+
+  /** `t` was cut at `cp`: it has what came before, and `hist` goes on from there. `factual`: see `forgetSystem`. */
+  private rewindTo(t: TurnState, hist: any[], cp: Checkpoint, factual = true): { kind: HistoryKind; fromIndex: number; edited?: boolean } {
+    this.forgetSystem(t, factual);
+    this.markKnown(t, hist.slice(0, cp.at));
+    t.checkpoints = t.checkpoints.filter((c) => c.at < cp.at);
+    return { kind: "append", fromIndex: cp.at };
   }
 
   /** Remember where this turn starts (index of its first user message) and Claude's
@@ -2354,6 +2415,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.flushPending(t);
     const turn = resp?.usage; // sum over the turn's requests (see usageNow)
     if (!t.oneShot) this.outOfUsage.delete(t.key);
+    t.retryCopy = undefined;
     if (turn) {
       t.lastUsage = turn;
       if (t.ocSession && !t.oneShot) updateUsage(t.ocSession, turn); // survive process restarts
@@ -2866,6 +2928,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     if (mode === "off") return;
     const name = String(call.toolName ?? "");
     if (!name || name.startsWith("mcp__") || NATIVE_SILENT.has(name)) return;
+    if (Object.hasOwn(toolAliases(t.host.toolList.map((x) => x.name)), name)) return; // called by an alias: OpenCode ran it
     const result = NATIVE_WITH_RESULT.has(name) ? this.nativeResultText(u) : "";
     const cap = this.config.claudeCode?.nativeActivityChars ?? NATIVE_RESULT_CHARS;
     const body = result.length > cap ? `${result.slice(0, cap)}…[truncated, ${result.length} chars]` : result;
@@ -3414,6 +3477,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
           description: this.toolDescription(name, typeof own === "string" ? prefixToolNames(own, names) : own),
           inputSchema: (t as any).inputSchema ?? { type: "object", properties: {} },
           ...(this.parallelTools().includes(name) ? { annotations: { readOnlyHint: true } } : {}),
+          _meta: TOOL_META,
         });
       }
     }
@@ -3664,7 +3728,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     prompt: LanguageModelV3CallOptions["prompt"], ctrl: ClaudeCodeControl, tools: McpToolDef[], cwd: string, extra?: Record<string, unknown>,
   ): any {
     const systemPrompt = this.buildSystemPromptMeta(prompt, ctrl, tools);
-    return { claudeCode: { options: sessionOptions(ctrl, cwd, extra) }, ...(systemPrompt !== undefined ? { systemPrompt } : {}) };
+    const options = sessionOptions(ctrl, cwd, extra);
+    // A native tool of the same name is the one meant; an alias of the user's stays.
+    const aliases = toolAliases(tools.map((x) => x.name).filter((name) => !options.tools?.includes?.(name)));
+    return { claudeCode: { options: { ...options, toolAliases: { ...aliases, ...options.toolAliases } } }, ...(systemPrompt !== undefined ? { systemPrompt } : {}) };
   }
 
   /** The FACTUAL part of OpenCode's system prompt: where we are, what the workspace is,
@@ -3868,15 +3935,35 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       });
       if (!found.size) continue;
       const results = [...found.values()];
+      const extras = this.imagesToResult(t, results, hist.slice(lastResultAt + 1));
       return {
         t,
         results,
         lastResultAt,
-        extras: hist.slice(lastResultAt + 1),
+        extras,
         aborted: results.some((r) => isInterrupted(r.output)),
       };
     }
     return null;
+  }
+
+  /** The images the tools of a step returned (see `toolFiles`) go into its last result; OpenCode doesn't say whose they
+   *  are. Claude Code presents a message that arrives in the middle of a turn as one the user sent. What a result can't
+   *  carry (a PDF) still goes in one. Returns what follows the results without what was moved. */
+  private imagesToResult(t: TurnState, results: Array<{ toolCallId: string; result: unknown }>, after: any[]): any[] {
+    const files = toolFiles(after[0]);
+    const last = results.filter((r) => !t.pendingPermissions.has(r.toolCallId)).at(-1);
+    if (!files || !last) return after;
+    const images: any[] = [], rest: any[] = [];
+    for (const p of files) {
+      const data = /^image\/(png|jpeg|gif|webp)$/.test(p.mediaType ?? "") ? this.toBase64(p.data) : null;
+      if (data) images.push({ type: "image", data, mimeType: p.mediaType });
+      else rest.push(p);
+    }
+    if (!images.length) return after;
+    const { content, ...result } = last.result as { content: any[] };
+    last.result = { ...result, content: [...content.filter((c) => rest.length || c.text !== FILES_ASIDE), ...images] };
+    return rest.length ? [{ ...after[0], content: [after[0].content[0], ...rest] }, ...after.slice(1)] : after.slice(1);
   }
 
   private isErrorOutput(output: any): boolean {
@@ -3891,16 +3978,15 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
    *  `read`, mixed blocks) is mapped through rather than flattened to a string, so
    *  the agent sees what OpenCode actually returned. */
   private toMcpResult(output: any): unknown {
-    const isErr = output?.type === "error-text" || output?.type === "error-json";
+    const isErr = isErrorToolOutput(output);
     if (output?.type === "content" && Array.isArray(output.value)) {
       const content = output.value
         .map((c: any) => {
           if (c?.type === "text") return { type: "text", text: String(c.text ?? "") };
-          if (c?.type === "media" || c?.type === "image") {
-            const data = c.data ?? c.value;
-            if (typeof data === "string") return { type: "image", data, mimeType: c.mediaType ?? c.mimeType ?? "image/png" };
-          }
-          return null;
+          const data = c?.data ?? c?.value, mimeType = c?.mediaType ?? c?.mimeType;
+          if (["media", "image", "image-data"].includes(c?.type) && typeof data === "string") return { type: "image", data, mimeType: mimeType ?? "image/png" };
+          // Any other file: said, not dropped.
+          return c?.type ? { type: "text", text: `[${[c.filename, mimeType ?? c.type].filter(Boolean).join(", ")}: a file this tool returned, which can't be shown here]` } : null;
         })
         .filter(Boolean);
       if (content.length) return { content, ...(isErr ? { isError: true } : {}) };

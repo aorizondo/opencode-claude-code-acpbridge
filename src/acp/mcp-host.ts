@@ -14,6 +14,7 @@ export interface McpToolDef {
   inputSchema: object;
   /** MCP tool annotations; `readOnlyHint` lets Claude Code run the tool in parallel. */
   annotations?: { readOnlyHint?: boolean };
+  _meta?: Record<string, unknown>;
 }
 
 export interface DeferredToolCall {

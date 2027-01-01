@@ -399,7 +399,10 @@ travels:
   results of its last tool calls, if no live turn was left to take them (`lateCalls`), go first, as
   `<latest_tool_calls>`: also that they were declined or cancelled (a reload cancels a pending
   `question`), as Claude Code's transcript only says "interrupted by the user".
-- **The same request again** (after an error): the user's last messages, or, in the middle of the work,
+- **The same request again** (after an error, OpenCode tries several times): Claude Code already wrote the message
+  down, unanswered, so the session goes back to right before it (`askedAgain`, a copy cut at the turn's checkpoint)
+  and gets it once. The copy of a try that fails too is deleted (`retryCopy`). The first message of a conversation
+  starts a new session. With no cut point, the user's last messages go again, and in the middle of the work
   "Continue from where you left off." (`againBlocks`).
 - **Profile change** (`cfgKey`): fork of the live session with the new options, no replay.
 - **System prompt change** (only when it travels: `append`/`replace`): a new session with a

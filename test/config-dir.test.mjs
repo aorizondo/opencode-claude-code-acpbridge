@@ -96,6 +96,29 @@ test("agent env: Claude Code's auto memory is off unless claudeCode.autoMemory; 
   assert.equal(agentEnv({ ctrl: { autoMemory: true }, pluginEnv: {}, inherited: {} }).CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
 });
 
+test("the agent waits two minutes for an answer to begin, and doesn't read `@file`s on its own; a set value stays", () => {
+  const env = agentEnv({ ctrl: {}, pluginEnv: {}, inherited: {} });
+  assert.equal(env.API_TIMEOUT_MS, "120000");
+  assert.equal(env.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK, "1");
+  assert.equal(env.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "1");
+  assert.equal(env.MAX_MCP_OUTPUT_TOKENS, "200000");
+  const own = agentEnv({ ctrl: {}, pluginEnv: { API_TIMEOUT_MS: "9" }, inherited: { MAX_MCP_OUTPUT_TOKENS: "7", CLAUDE_CODE_DISABLE_FILE_MENTIONS: "0" } });
+  assert.deepEqual([own.API_TIMEOUT_MS, own.MAX_MCP_OUTPUT_TOKENS, own.CLAUDE_CODE_DISABLE_FILE_MENTIONS], ["9", "7", "0"]);
+  // A gateway can hold an answer back until it is whole.
+  const gateway = agentEnv({ ctrl: {}, pluginEnv: {}, inherited: { ANTHROPIC_BASE_URL: "http://gw" } });
+  assert.equal(gateway.API_TIMEOUT_MS, undefined);
+  assert.equal(gateway.CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK, undefined);
+});
+
+test("what would win over the effort picked, the login or a long tool is not inherited; in the plugin's env it is a choice", () => {
+  const vars = { CLAUDE_CODE_EFFORT_LEVEL: "max", CLAUDE_CODE_SIMPLE: "1", MCP_TOOL_TIMEOUT: "60000" };
+  const inherited = agentEnv({ ctrl: {}, pluginEnv: {}, inherited: { ...vars, PATH: "/bin" } });
+  for (const key of Object.keys(vars)) assert.equal(inherited[key], undefined, key);
+  assert.equal(inherited.PATH, "/bin");
+  const chosen = agentEnv({ ctrl: {}, pluginEnv: vars, inherited: {} });
+  for (const [key, value] of Object.entries(vars)) assert.equal(chosen[key], value, key);
+});
+
 test("applyAgentEnvDefaults: sets the default, keeps a set value", () => {
   const unset = {};
   applyAgentEnvDefaults(unset);

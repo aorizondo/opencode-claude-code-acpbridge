@@ -334,9 +334,28 @@ export function listingSources(ctrl: ClaudeCodeControl): string[] {
 
 /** Defaults for the agent process, applied unless the user set them (inherited env or the plugin's `env`). */
 export function applyAgentEnvDefaults(env: Record<string, string>): void {
-  // claude-agent-acp (dist/session-env.js) reads this: `summarized` makes the thinking block show in OpenCode.
-  if (!env.CLAUDE_CODE_THINKING_DISPLAY) env.CLAUDE_CODE_THINKING_DISPLAY = "summarized";
+  const defaults: Record<string, string> = {
+    // claude-agent-acp (dist/session-env.js) reads this: `summarized` makes the thinking block show in OpenCode.
+    CLAUDE_CODE_THINKING_DISPLAY: "summarized",
+    // OpenCode attaches the `@file`s of a message itself, by its own permissions: Claude Code would read them once more, by none.
+    CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+    // Images count by tokens, 25,000 per result unless told (text goes by `anthropic/maxResultSizeChars`).
+    MAX_MCP_OUTPUT_TOKENS: "200000",
+  };
+  // How long an answer may take to BEGIN, however long it is then: 4 minutes, and 10 on the next try, unless told. It
+  // takes under 30 s in 999 of 1000 requests, so what hasn't begun in two minutes is a connection that died. The
+  // fallback waits for the whole answer before it begins. A gateway may do that too: its setup is the user's.
+  if (!env.ANTHROPIC_BASE_URL) Object.assign(defaults, { API_TIMEOUT_MS: "120000", CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: "1" });
+  for (const [key, value] of Object.entries(defaults)) if (!env[key]) env[key] = value;
 }
+
+/** Left out of what the agent inherits: each would win over the bridge, in every session. They come along when OpenCode is
+ *  started from a shell that has them, or from inside Claude Code. In the plugin's `env` they are the user's choice. */
+const NOT_INHERITED = new Set([
+  "CLAUDE_CODE_EFFORT_LEVEL", // the effort picked in OpenCode
+  "CLAUDE_CODE_SIMPLE", // no subscription login
+  "MCP_TOOL_TIMEOUT", // cuts OpenCode's tools short: a subagent, a question to the user
+]);
 
 /**
  * The environment of every agent process the bridge spawns (runtime, discovery, the session helpers). One
@@ -354,9 +373,8 @@ export function agentEnv(opts: {
   streamCloseTimeoutMs?: number;
 }): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const source of [opts.inherited ?? process.env, opts.pluginEnv ?? {}]) {
-    for (const [key, value] of Object.entries(source)) if (value) env[key] = value;
-  }
+  for (const [key, value] of Object.entries(opts.inherited ?? process.env)) if (value && !NOT_INHERITED.has(key)) env[key] = value;
+  for (const [key, value] of Object.entries(opts.pluginEnv ?? {})) if (value) env[key] = value;
   if (opts.claudeExecutable) env.CLAUDE_CODE_EXECUTABLE = opts.claudeExecutable;
   const configDir = resolveConfigDir(opts.ctrl, opts.pluginEnv, opts.inherited ?? process.env);
   if (configDir) env.CLAUDE_CONFIG_DIR = configDir;

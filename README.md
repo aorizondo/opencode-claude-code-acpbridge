@@ -301,7 +301,7 @@ the provider.
 | `args` | `string[]` | `ACP_ARGS` (JSON array or space-separated) | — | Arguments for `command`. |
 | `cwd` | `string` | `ACP_CWD` | each session's OpenCode directory | Working directory of every Claude Code session. Unset, each session works in the directory of its OpenCode session; set, all of them use this one. Claude Code's `PWD` is set to the same directory, so its `# Environment` note and shell agree. A session without a project works in the folder OpenCode makes for it. A session keeps the directory it was created in: when OpenCode's directory moves, the next prompt names the new one (no fork). If the first one is deleted later, a restart opens a new session in the current one, with the history. |
 | `stripEnvironment` | `boolean` | — | `true` | Replaces OpenCode's `<env>` block, and the sentence that introduces it (one Anthropic's classifier flags), with an instruction to discover the environment with tools. The temporary-directory hint and, on a paired machine, the machine notice are kept. Its Working directory becomes the Claude session cwd. `false` leaves OpenCode's block untouched. |
-| `env` | `Record<string,string>` | — | — | Extra environment variables for the agent process. |
+| `env` | `Record<string,string>` | — | — | Extra environment variables for the agent process. These have a default, which yours replaces: `API_TIMEOUT_MS` (`120000`: how long an answer may take to begin before it is asked for again; not set behind a gateway, `ANTHROPIC_BASE_URL`), `MAX_MCP_OUTPUT_TOKENS` (`200000`) and `CLAUDE_CODE_DISABLE_FILE_MENTIONS` (`1`: OpenCode attaches the `@file`s of a message; Claude Code would read them too, outside OpenCode's permissions). `CLAUDE_CODE_EFFORT_LEVEL`, `CLAUDE_CODE_SIMPLE` and `MCP_TOOL_TIMEOUT` only count here, not when inherited from the shell OpenCode was started from: they would win over the effort you pick, the login and a long tool. |
 | `claudeExecutable` | `string` | `CLAUDE_CODE_EXECUTABLE` | `command -v claude` | Path to the `claude` binary. |
 | `streamCloseTimeoutMs` | `number` | `ACP_STREAM_CLOSE_TIMEOUT_MS` | `600000` | Sets `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` for older agents. `claude-agent-acp` ≥ 0.31 doesn't read it: a pending tool call is bounded by `MCP_TOOL_TIMEOUT` (~27 h by default), so waiting for you to approve a permission never cuts the turn. |
 | `providerId` | `string` | — | `"acp"` | Provider id the models are registered under (see [below](#changing-the-provider-id)). |
@@ -601,6 +601,7 @@ top-level `claudeCode` options ([below](#native-features-outside-preset)). The p
     plainly the tool — in backticks, as a call (`read(`) or before "tool". Prose, fenced code,
     tool outputs and your own messages are left as they are. Before this, a copied bare name got
     "No such tool available" (`⚙ shell — failed` in the answer).
+    Called by the bare name anyway, or as `tools.shell`, Claude Code takes it for the one it stands for.
   - Claude's own versions are disabled: `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `Glob`,
     `Grep`, `WebFetch`, `TodoWrite`. Whatever Claude reads lands in OpenCode's history, which
     another model may need later.
@@ -804,6 +805,7 @@ per turn decision.
 | `Model unavailable: acp/…`, or a new model isn't in the list | Claude Code doesn't list it now, and hasn't in the last 14 days. Update Claude Code if the model is newer than your version, then run `npx opencode-claude-code-acpbridge sync claude-agent-acp` to see what it reports. |
 | `Authentication required` | Claude Code isn't logged in, or the isolated config dir has no credentials. Run `claude` and log in; with `configDir: "isolated"` the provider links `~/.claude/.credentials.json` automatically. |
 | Claude says it has no `read` / doesn't use the tools | The internal MCP server must run with `node` (on the `PATH`). Override with `ACP_RUNTIME_NODE`. |
+| A turn waits for minutes, then `No response from API` | The connection died without a word. Claude Code asks again after two minutes (`API_TIMEOUT_MS`), up to ten times. Behind a gateway (`ANTHROPIC_BASE_URL`) it waits longer, unless you set that variable in `env`. |
 | `Claude Code: usage limit reached …` | Your subscription limit. Switch to another model and come back later: the session is kept. |
 | `Claude can't use thinking from another organization` | The Claude account changed, and Claude's earlier reasoning doesn't work in this one. The conversation goes on: see [Another Claude account](#switching-models-mid-session-and-token-cost). Shown inside the answer before 0.21.0. |
 | `Claude Code: this session's folder is not there any more …` | It was deleted while OpenCode had the session open (a removed worktree, for example). Create it again or move the session to another folder, then send the message again. |
