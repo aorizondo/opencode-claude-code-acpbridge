@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.21.1] — 2026-12-31
+
 ### Fixed
 
 - **A compaction wrote the whole conversation to the cache again** when OpenCode's `compaction` agent has a model of
