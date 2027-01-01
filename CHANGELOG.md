@@ -8,6 +8,8 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-31
+
 ### Added
 
 - **OpenCode's tools can be called by their bare names.** `shell` or `tools.read`, copied from a skill, a file or an
