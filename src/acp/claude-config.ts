@@ -177,6 +177,15 @@ export interface ClaudeCodeControl {
    * leaves Claude Code's default.
    */
   autoCompactPct?: number;
+  /**
+   * Which model writes the summary when OpenCode compacts a conversation. OpenCode's `compaction` agent can have a model
+   * of its own, but each model has its own prompt cache: on another one the whole conversation is written again, hundreds
+   * of thousands of tokens, instead of read.
+   *  - `"conversation"` (default): the conversation's own model and effort, while its cache is alive; the one OpenCode
+   *    asks for otherwise.
+   *  - `"requested"`: always the one OpenCode asks for.
+   */
+  compactionModel?: "conversation" | "requested";
   /** How long a turn waits for a running native `/compact` (shown as progress) before cancelling
    *  it so the turn can go on. Default 600000 (10 min): a large session takes minutes to compact. */
   compactWaitMs?: number;

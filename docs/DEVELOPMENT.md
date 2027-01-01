@@ -178,6 +178,10 @@ conversation**.
     (OpenCode compacts in the background of a turn, and between two steps, when the request already
     carries the finished tool's result and must not be taken for the turn's continuation), not live, or
     already full (the history comes reduced to one text, without tools), it is a side call.
+    The copy runs on the model and effort of the conversation's last request, read in its transcript (`cachedRun`),
+    as long as the cache that request wrote is alive: the model OpenCode asks for has a cache of its own, with
+    nothing of this conversation in it. It is opened on them (`_meta`), not switched to them: a model outside Claude
+    Code's list loses its effort in a switch.
   - A user turn that arrives while the live session answers a compaction takes it over (`supersede`):
     the compaction ends with an error, and OpenCode asks again. A turn overtaken by another one ends for
     good (`finalError`): asked again, it would stop its successor.

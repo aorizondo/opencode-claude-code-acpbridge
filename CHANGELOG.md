@@ -8,6 +8,15 @@ All notable changes to `opencode-claude-code-acpbridge`. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A compaction wrote the whole conversation to the cache again** when OpenCode's `compaction` agent has a model of
+  its own (a cheap one, usually): each model has its own prompt cache. Measured in real use: 28 of 39 compactions,
+  some 300,000 tokens each. The summary is now written by the conversation's own model and effort while its cache is
+  alive, so it reads what is already there; after that, OpenCode's choice is used as before.
+  `claudeCode.compactionModel: "requested"` always uses OpenCode's choice.
+- A compaction was asked of a model that had run out of usage, even after switching to another one.
+
 ## [0.21.0] — 2026-12-30
 
 ### Added

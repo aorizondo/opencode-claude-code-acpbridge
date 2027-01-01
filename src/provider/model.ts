@@ -51,7 +51,7 @@ import {
   anchorsHash, anchorsOf, classifyAnchors, endsWithBridgeNotice, bridgeNoticeText, classifyHistory, firstUserText, hashText, historyOf, isTransient, knownExtent, msgKey,
   pickCheckpoint, prefixHash, seenDespiteEdits, sentEnd, sharedExtent, stripInjected, systemText, verifiedCheckpoint, verifiedCheckpoints, type Checkpoint, type HistoryKind, type SentEnd,
 } from "./history.js";
-import { lastAssistantUuid, transcriptPath, userAfter } from "./transcript.js";
+import { lastAssistantUuid, lastRequest, transcriptPath, userAfter } from "./transcript.js";
 import { CARRY_REASONING_CHARS, isAccountNotice, reasoningNote, signedInOrg, unreadableReasoning } from "./account.js";
 
 const log = logger("acp-orchestrator");
@@ -75,6 +75,8 @@ const CATCHUP_RESULT_CHARS = 8000;
 /** Ceiling for a full-history replay into a new session (~100k tokens): beyond it the
  *  oldest turns are dropped — a 656k-char replay was seen in the wild. */
 const REPLAY_BUDGET_CHARS = 400_000;
+/** A cache this close to its end counts as gone: opening a copy of the session takes seconds. */
+const CACHE_MARGIN_MS = 60_000;
 /** A full replay smaller than this goes out in one prompt (re-replaying it is cheap). */
 const SPLIT_REPLAY_MIN_CHARS = 20_000;
 /** Longest a context-only replay turn may take before the replay is sent whole instead. */
@@ -192,6 +194,8 @@ interface TurnState {
   /** Answers one side call and is closed then, however it ended (see `startSide`). The registry
    *  entry, the model and the compaction of the conversation are none of its business. */
   oneShot?: boolean;
+  /** Of a side call: the key of the conversation it is about. */
+  sideOf?: string;
   /** The agent process still runs the model and effort of `meta`: nothing changed them since. */
   asOpened: boolean;
   /** Runtime config already applied via setSessionMode/setSessionConfigOption (no reset needed). */
@@ -856,6 +860,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
   private readonly locks = new Map<string, Promise<void>>();
   /** Per-call model override (see `doStream`). */
   private readonly callModel = new WeakMap<object, string>();
+  /** Conversations whose latest request hit Claude's usage limit, which can be one model's only (see `cachedRun`). */
+  private readonly outOfUsage = new Set<string>();
   private idSeq = 0;
   private promptCaps: Record<string, boolean> = {};
   /** The agent merges a prompt sent mid-turn into the running turn (claude-agent-acp). */
@@ -1121,7 +1127,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // history doesn't fit any more, which is what the live session holds.
     if (po.requestKind === "compaction") {
       const reduced = tools.length === 0 && live?.toolsKey !== "";
-      return live && !reduced && (await this.serveCompaction(live, controller, options, ref, mode)) ? undefined : true;
+      const able = live && !reduced && !this.outOfUsage.has(key); // its model can write it
+      return able && (await this.serveCompaction(live, controller, options, ref, mode)) ? undefined : true;
     }
     // A caller that doesn't say what the request is (programmatic use): one without tools, next to
     // a live conversation that has them, is a title or a summary. A genuinely tool-less
@@ -1550,6 +1557,9 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     // Without the conversation's tools a request is complete in itself: a title, or a compaction
     // OpenCode already reduced to text.
     const source = po.requestKind === "generate" || tools.length ? this.sideSource(live, po, hist, convKey) : undefined;
+    const asked = { model: ctrl.model, effort: ctrl.effort };
+    let own = source && po.requestKind === "compaction" ? this.cachedRun(conv, live, source, ctrl) : undefined;
+    if (own) Object.assign(ctrl, own);
     const idPrefix = `acp_${randomBytes(5).toString("hex")}_`;
     const host = new McpHost("host", idPrefix);
     let session: any;
@@ -1574,6 +1584,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         }
       }
       if (!forked) {
+        if (own) { Object.assign(ctrl, asked); own = undefined; } // no copy, no cache to read
         cwd = this.sessionCwd(po);
         host.setTools(tools);
         meta = this.sessionMeta(options.prompt, ctrl, tools, cwd);
@@ -1594,7 +1605,10 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       convKey,
       toolsKey: host.toolList.map((x) => x.name).sort().join(","),
       oneShot: true,
-      ocModel: this.callModel.get(options) ?? this.modelId,
+      sideOf: conv,
+      // Its process was started on them: nothing left to apply, and the window it reports is not the asked model's.
+      ...(own ? { appliedModel: own.model, appliedEffort: own.effort, effortModel: own.model, ocModel: live?.ocModel }
+        : { ocModel: this.callModel.get(options) ?? this.modelId }),
       meta,
       agentModel: configOption(session, "model"),
       controller,
@@ -1619,7 +1633,8 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
         : [...this.contextBlocks(t, options.prompt, ctrl), ...this.blocksFor(hist, t, "replay")];
       this.decide(options, {
         decision: "side", request: po.requestKind ?? "no tools", session: t.sessionId,
-        ...(forked ? { fork: source!.id, from: source!.from } : {}), keys: hist.length, chars: blocksChars(blocks),
+        ...(forked ? { fork: source!.id, from: source!.from } : {}), ...(own ? { model: own.model, effort: own.effort, asked: asked.model } : {}),
+        keys: hist.length, chars: blocksChars(blocks),
       });
       if (this.cancelledBeforePrompt(ref, t)) return;
       this.sendPrompt(t, blocks);
@@ -1627,6 +1642,18 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       this.endTurn(t);
       throw e;
     }
+  }
+
+  /** The model and effort the conversation ran on last, while the cache it wrote is alive: a copy of it that runs on the
+   *  same reads that cache, and any other model or effort writes the whole conversation again (see `compactionModel`).
+   *  The transcript's model, not the name the session asks for: `opus` can mean a newer one by now. */
+  private cachedRun(
+    conv: string, live: TurnState | undefined, source: { id: string; cwd: string }, ctrl: ClaudeCodeControl,
+  ): { model: string; effort?: string } | undefined {
+    if (ctrl.compactionModel === "requested" || this.outOfUsage.has(conv)) return undefined;
+    const last = lastRequest(transcriptPath(this.claudeConfigDir(), source.cwd, source.id));
+    if (!last || Date.now() - last.at > last.cacheMs - CACHE_MARGIN_MS) return undefined;
+    return { model: last.model, effort: live ? live.appliedEffort : last.effort };
   }
 
   /** What a side call can fork: the live session, else the registered one. `from`: where what it
@@ -2326,6 +2353,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
     this.closeBlocks(t);
     this.flushPending(t);
     const turn = resp?.usage; // sum over the turn's requests (see usageNow)
+    if (!t.oneShot) this.outOfUsage.delete(t.key);
     if (turn) {
       t.lastUsage = turn;
       if (t.ocSession && !t.oneShot) updateUsage(t.ocSession, turn); // survive process restarts
@@ -2361,6 +2389,7 @@ export class ACPOrchestratorModel implements LanguageModelV3 {
       t.resync = true;
     }
     t.afterTurn = null; // a compaction that failed: OpenCode compacted nothing
+    if (limitError(err)) this.outOfUsage.add(t.sideOf ?? t.key);
     dbg(`prompt error: ${errorText(err)}`);
     // Failed while OpenCode runs a step (the stream is closed between a tool-call and its
     // continuation): kept for the continuation, which would otherwise wait forever.

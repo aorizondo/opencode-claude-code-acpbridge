@@ -79,6 +79,28 @@ export function lastAssistantUuid(file: string): string | undefined {
   } catch { return undefined; /* no transcript (other configDir, agent not writing one) */ }
 }
 
+/** The last request of the main conversation: what it ran on, when it was answered and how long the prompt cache it
+ *  wrote lives (one hour on a subscription, five minutes otherwise; every read starts it over). */
+export function lastRequest(file: string): { model: string; effort?: string; at: number; cacheMs: number } | undefined {
+  let last: { model: string; effort?: string; at: number; cacheMs: number } | undefined;
+  try {
+    growingTail(file, (lines) => {
+      last = undefined;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].includes('"type":"assistant"')) continue;
+        const e = parse(lines[i]), m = e?.message;
+        if (e?.type !== "assistant" || e.isSidechain || !m?.usage || typeof m.model !== "string" || m.model === "<synthetic>") continue;
+        last ??= { model: m.model, effort: typeof e.effort === "string" ? e.effort : undefined, at: Date.parse(e.timestamp) || 0, cacheMs: 5 * 60_000 };
+        const written = m.usage.cache_creation;
+        if (written?.ephemeral_1h_input_tokens > 0) return (last.cacheMs = 60 * 60_000);
+        if (written?.ephemeral_5m_input_tokens > 0) return last.cacheMs;
+      }
+      return undefined;
+    });
+  } catch { /* no transcript (other configDir, agent not writing one) */ }
+  return last;
+}
+
 /** A user entry that claude-agent-acp's replay shows as a prompt (the ones a fork cursor can
  *  sit before): not tool results, not meta/compaction/command entries. */
 export function isShownUser(e: any): boolean {
